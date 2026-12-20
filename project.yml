@@ -1,0 +1,58 @@
+name: RegionMirror
+options:
+  bundleIdPrefix: org.regionmirror
+  deploymentTarget:
+    macOS: "14.0"
+    iOS: "17.0"
+packages:
+  MirrorCore:
+    path: MirrorCore
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_STYLE: Automatic
+targets:
+  RegionMirrorMac:
+    type: application
+    platform: macOS
+    sources: [Mac]
+    dependencies:
+      - package: MirrorCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.regionmirror.mac
+        PRODUCT_NAME: Region Mirror
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_LSUIElement: YES
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: Region Mirror sends text from marked regions to your paired phone.
+        INFOPLIST_KEY_NSAppleEventsUsageDescription: Not used.
+        ENABLE_HARDENED_RUNTIME: NO
+        ENABLE_APP_SANDBOX: NO
+    info:
+      path: Mac/Info.plist
+      properties:
+        NSBonjourServices: ["_regionmirror._tcp"]
+        LSUIElement: true
+        NSLocalNetworkUsageDescription: Region Mirror sends text from marked regions to your paired phone.
+  RegionMirrorPhone:
+    type: application
+    platform: iOS
+    sources: [iOS]
+    dependencies:
+      - package: MirrorCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.regionmirror.phone
+        PRODUCT_NAME: Region Mirror
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+    info:
+      path: iOS/Info.plist
+      properties:
+        NSBonjourServices: ["_regionmirror._tcp"]
+        NSLocalNetworkUsageDescription: Region Mirror finds your Mac to receive text from marked regions.
+        UIBackgroundModes: [audio]

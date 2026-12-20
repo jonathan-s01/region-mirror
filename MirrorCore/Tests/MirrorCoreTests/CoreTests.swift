@@ -1,0 +1,117 @@
+import XCTest
+import Network
+@testable import MirrorCore
+
+final class DetectorTests: XCTestCase {
+    func testBaselineSendsNothing() {
+        var d = ChangeDetector()
+        XCTAssertTrue(d.ingest(["a", "b"]).isEmpty)
+    }
+
+    func testStreamingGrowthThenFinal() {
+        var d = ChangeDetector(stability: 1.5)
+        let t0 = Date()
+        _ = d.ingest(["hi"], now: t0)
+        var e = d.ingest(["hi", "Hel"], now: t0)
+        XCTAssertEqual(e.map(\.kind), [.partial]); XCTAssertEqual(e[0].text, "Hel")
+        let id = e[0].messageID
+        e = d.ingest(["hi", "Hello there"], now: t0 + 0.3)
+        XCTAssertEqual(e, [.init(kind: .partial, messageID: id, text: "Hello there")])
+        XCTAssertTrue(d.tick(now: t0 + 1.0).isEmpty)
+        e = d.tick(now: t0 + 2.0)
+        XCTAssertEqual(e, [.init(kind: .final, messageID: id, text: "Hello there")])
+        XCTAssertTrue(d.tick(now: t0 + 5).isEmpty)
+    }
+
+    func testNewBlockFinalisesPrevious() {
+        var d = ChangeDetector()
+        let t0 = Date()
+        _ = d.ingest(["a"], now: t0)
+        _ = d.ingest(["a", "b"], now: t0)
+        let e = d.ingest(["a", "b", "c", "d"], now: t0 + 0.1)
+        XCTAssertEqual(e.map(\.kind), [.final, .final, .partial])
+        XCTAssertEqual(e.map(\.text), ["b", "c", "d"])
+    }
+
+    func testScrollWindowIsNotReset() {
+        var d = ChangeDetector()
+        _ = d.ingest(["1", "2", "3", "4"])
+        let e = d.ingest(["3", "4", "5"])
+        XCTAssertEqual(e.map(\.kind), [.partial]); XCTAssertEqual(e[0].text, "5")
+    }
+
+    func testRewriteIsReset() {
+        var d = ChangeDetector()
+        _ = d.ingest(["1", "2", "3"])
+        let e = d.ingest(["x", "y"])
+        XCTAssertEqual(e.map(\.kind), [.reset]); XCTAssertEqual(e[0].text, "x\ny")
+    }
+
+    func testNormalisation() {
+        XCTAssertEqual(TextNormalizer.normalize("a\u{200B}  b\n\u{00A0}c"), "a b c")
+        var d = ChangeDetector()
+        _ = d.ingest(["same text"])
+        XCTAssertTrue(d.ingest(["same\u{200B}  text"]).isEmpty)
+    }
+}
+
+final class CryptoTests: XCTestCase {
+    func testFraming() throws {
+        var fb = FrameBuffer()
+        let f = FrameBuffer.frame(Data("hello".utf8)) + FrameBuffer.frame(Data("world".utf8))
+        fb.append(f.prefix(7))
+        XCTAssertNil(try fb.next())
+        fb.append(f.dropFirst(7))
+        XCTAssertEqual(try fb.next(), Data("hello".utf8))
+        XCTAssertEqual(try fb.next(), Data("world".utf8))
+        XCTAssertNil(try fb.next())
+    }
+
+    func testSealOpenAndWrongKey() throws {
+        let k = MirrorCrypto.key(fromCode: "123456")
+        let s = try MirrorCrypto.seal(Data("x".utf8), key: k)
+        XCTAssertEqual(try MirrorCrypto.open(s, key: k), Data("x".utf8))
+        XCTAssertThrowsError(try MirrorCrypto.open(s, key: MirrorCrypto.key(fromCode: "654321")))
+    }
+
+    func testDelta() {
+        XCTAssertEqual(Delta.newPart(old: "Hello", new: "Hello there"), "there")
+        XCTAssertEqual(Delta.newPart(old: "x", new: "yz"), "yz")
+    }
+}
+
+final class LoopbackTests: XCTestCase {
+    func testPairThenResumeOverLoopback() throws {
+        let server = MirrorServer(macName: "TestMac")
+        try server.start(port: 47_311)
+        defer { server.stop() }
+        let code = server.beginPairing()
+        server.setRegions([RegionInfo(id: "r1", name: "Chat", status: .tracking)])
+        server.publish(regionID: "r1", kind: .final, messageID: 1, text: "earlier")
+
+        let client = MirrorClient(deviceName: "TestPhone")
+        let ep = NWEndpoint.hostPort(host: "127.0.0.1", port: 47_311)
+        let got = expectation(description: "update")
+        var seen: [String] = []
+        client.onServer = { m in
+            if case .update(let u) = m { seen.append("\(u.text):\(u.replay)"); if seen.count == 2 { got.fulfill() } }
+        }
+        client.connect(endpoint: ep, name: "TestMac-\(UUID())", code: code)
+        sleep(1)
+        server.publish(regionID: "r1", kind: .partial, messageID: 2, text: "live")
+        wait(for: [got], timeout: 5)
+        XCTAssertEqual(seen, ["earlier:true", "live:false"])
+    }
+
+    func testWrongCodeRejected() throws {
+        let server = MirrorServer(macName: "TestMac")
+        try server.start(port: 47_312)
+        defer { server.stop() }
+        _ = server.beginPairing()
+        let client = MirrorClient(deviceName: "P")
+        let failed = expectation(description: "failed")
+        client.onConnection = { if case .failed = $0 { failed.fulfill() } }
+        client.connect(endpoint: .hostPort(host: "127.0.0.1", port: 47_312), name: "X-\(UUID())", code: "000000")
+        wait(for: [failed], timeout: 5)
+    }
+}
