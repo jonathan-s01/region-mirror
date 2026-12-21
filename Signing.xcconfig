@@ -1,0 +1,4 @@
+// Personal signing settings go in Local.xcconfig, which git ignores:
+//   DEVELOPMENT_TEAM = XXXXXXXXXX
+//   BUNDLE_SUFFIX = .yourname
+#include? "Local.xcconfig"

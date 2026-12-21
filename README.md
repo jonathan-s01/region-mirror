@@ -30,4 +30,4 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 xcodegen generate
 (cd MirrorCore && swift test --disable-sandbox)
 ```
-Phone install uses the free personal team; see the Switchboard notes for the signing flags. Reinstall every 7 days.
+Phone install: create `Local.xcconfig` with `DEVELOPMENT_TEAM` and `BUNDLE_SUFFIX` (see `Signing.xcconfig`). With a free personal team, reinstall every 7 days.

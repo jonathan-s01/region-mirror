@@ -38,11 +38,14 @@ targets:
     type: application
     platform: iOS
     sources: [iOS]
+    configFiles:
+      Debug: Signing.xcconfig
+      Release: Signing.xcconfig
     dependencies:
       - package: MirrorCore
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: org.regionmirror.phone
+        PRODUCT_BUNDLE_IDENTIFIER: org.regionmirror.phone$(BUNDLE_SUFFIX)
         PRODUCT_NAME: Region Mirror
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: YES
