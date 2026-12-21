@@ -3,3 +3,6 @@ build/
 .build/
 DerivedData/
 Local.xcconfig
+.DS_Store
+.swiftpm/
+xcuserdata/
