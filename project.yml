@@ -16,6 +16,7 @@ targets:
     type: application
     platform: macOS
     sources: [Mac]
+    scheme: {}
     dependencies:
       - package: MirrorCore
     settings:
@@ -38,6 +39,7 @@ targets:
     type: application
     platform: iOS
     sources: [iOS]
+    scheme: {}
     configFiles:
       Debug: Signing.xcconfig
       Release: Signing.xcconfig
