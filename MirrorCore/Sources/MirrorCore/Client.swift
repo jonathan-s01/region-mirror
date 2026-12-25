@@ -114,6 +114,8 @@ public final class MirrorClient {
                         self.key = k
                     } else {
                         self.main { self.onConnection?(.needsPairing(name)) }
+                        self.fc = nil
+                        fc.onClose = nil
                         fc.cancel()
                     }
                 } catch { fc.cancel() }
