@@ -29,3 +29,19 @@
 - Reason: the first build was scoped to milestones M0 to M3 plus OCR.
 - Alternatives considered: including it in the first build.
 - Source: project owner.
+
+## 2026-12-24: Protocol version 2, with version and minVersion on both sides
+- Decision: `hello` and `resume` carry `version` and `minVersion`; a peer that sends none counts as version 1 and is accepted. See docs/protocol.md.
+- Reason: spec section 11. Both sides can then say which app to update, and existing installs keep working.
+
+## 2026-12-24: Shortcuts are edited with pickers and toggles, not a key recorder
+- Decision: Settings offers a key picker and four modifier toggles per action.
+- Reason: a recorder is hard to use with VoiceOver, whose own modifier is Control-Option.
+
+## 2026-12-24: Change detection matches blocks with a diff
+- Decision: blocks keep their own message IDs; removals alone and empty reads are ignored; additions above the first surviving block are not sent.
+- Reason: footers, typing indicators and redraws caused silent resets or repeated text.
+
+## 2026-12-24: "Next region" is a UIKit rotor plus actions
+- Decision: a custom rotor on the window that changes the region shown, with Next region and Previous region actions as well.
+- Reason: SwiftUI rotors only move between elements already on screen, and on iPhone other regions are not.
