@@ -13,8 +13,9 @@ Mark parts of any Mac window and read their new text on an iPhone or iPad. Built
 - Mac shortcuts set in Settings with ordinary controls (mark at focus, mark under pointer, pause or resume all, resend), with conflicts reported.
 - Protocol version 2, documented in `docs/protocol.md`; a mismatch says which app to update.
 
+- Bluetooth Low Energy fallback (spec 5.2), untested on devices: the same encrypted protocol in small chunks, compressed, with only the new end of a growing message. The phone moves to it when the network does not work and back when it does, saying which link it is on. Turn it off in either app's settings. See `docs/plans/bluetooth-fallback.md`.
+
 ## Not built
-- Bluetooth Low Energy fallback (spec 5.2). The link layer is isolated in `MirrorCore/Server.swift` and `Client.swift`.
 - Live Activity or audio-session tricks for background use. The app asks for the audio background mode but does not hold a session; keep it open.
 - Marking under the VoiceOver cursor directly. It uses the system keyboard focus, which VoiceOver follows when "keyboard focus follows VoiceOver cursor" is on, or the pointer.
 

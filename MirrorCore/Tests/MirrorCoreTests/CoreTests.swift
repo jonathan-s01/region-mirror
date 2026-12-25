@@ -1,4 +1,5 @@
 import XCTest
+import CryptoKit
 import Network
 @testable import MirrorCore
 
@@ -309,5 +310,146 @@ final class ReconnectTests: XCTestCase {
         client.connect(endpoint: ep, name: mac, code: nil)
         wait(for: [expected!], timeout: 5)
         XCTAssertEqual(seen, ["one", "two"])
+    }
+}
+
+final class BluetoothTests: XCTestCase {
+    /// Two chunked links joined in memory, delivering on the main run loop when pumped.
+    private func pair(chunk: Int) -> (ChunkedLink, ChunkedLink, () -> Void) {
+        let a = ChunkedLink(), b = ChunkedLink()
+        var queue: [(ChunkedLink, Data)] = []
+        for (from, to) in [(a, b), (b, a)] {
+            from.maxChunk = { chunk }
+            from.write = { queue.append((to, $0)); return true }
+        }
+        return (a, b, { while !queue.isEmpty { let (l, d) = queue.removeFirst(); l.received(d) } })
+    }
+
+    func testFramesSurviveChunking() {
+        let (a, b, run) = pair(chunk: 7)
+        var got: [Data] = []
+        b.onFrame = { got.append($0) }
+        let big = Data((0..<2000).map { UInt8($0 % 251) })
+        a.send(big); a.send(Data("x".utf8))
+        run()
+        XCTAssertEqual(got, [big, Data("x".utf8)])
+    }
+
+    func testBusyRadioIsResumed() {
+        let a = ChunkedLink()
+        var free = 1, chunks = 0, drained = false
+        a.write = { _ in guard free > 0 else { return false }; free -= 1; chunks += 1; return true }
+        a.onDrain = { drained = true }
+        a.send(Data(count: 40))
+        XCTAssertTrue(a.isBusy)
+        free = 100; a.pump()
+        XCTAssertFalse(a.isBusy); XCTAssertTrue(drained)
+        XCTAssertEqual(chunks, 3)   // 44 bytes, 19 per chunk
+    }
+
+    func testLostChunkAndCloseEndTheLink() {
+        let a = ChunkedLink()
+        var closed = 0
+        a.onClose = { _ in closed += 1 }
+        a.received(Data([1, 0]))
+        a.received(Data([0, 0]))
+        XCTAssertEqual(closed, 1)
+        let (c, d, run) = pair(chunk: 20)
+        d.onClose = { _ in closed += 1 }
+        c.cancel(); run()
+        XCTAssertEqual(closed, 2)
+    }
+
+    func testPackingAndDeltas() throws {
+        let long = Data(String(repeating: #"{"a":"hello"}"#, count: 40).utf8)
+        XCTAssertLessThan(Packing.pack(long).count, long.count)
+        XCTAssertEqual(try Packing.unpack(Packing.pack(long)), long)
+        XCTAssertEqual(try Packing.unpack(Data("{}".utf8)), Data("{}".utf8))
+
+        var send = DeltaState(), receive = DeltaState()
+        for text in ["The quick brown", "The quick brown fox 🦊", "The quick brown fox 🦊 jumps", "Changed"] {
+            let u = Update(seq: 1, regionID: "r", kind: .partial, messageID: 1, text: text, time: 0)
+            let wire = send.encode(u)
+            if text.hasSuffix("jumps") { XCTAssertEqual(wire.text, " jumps") }
+            XCTAssertEqual(try receive.decode(wire), u)
+        }
+        var fresh = DeltaState()
+        var bad = Update(seq: 1, regionID: "r", kind: .partial, messageID: 1, text: "x", time: 0)
+        bad.keep = 3
+        XCTAssertThrowsError(try fresh.decode(bad))
+    }
+
+    func testBusyOutboxKeepsOnlyNewestPartial() {
+        var box = Outbox()
+        let u = { (seq: UInt64, kind: Update.Kind) in
+            ServerMessage.update(Update(seq: seq, regionID: "r", kind: kind, messageID: 1, text: "", time: 0))
+        }
+        XCTAssertTrue(box.offer(u(1, .partial), busy: true).isEmpty)
+        XCTAssertTrue(box.offer(u(2, .partial), busy: true).isEmpty)
+        XCTAssertEqual(box.held.map(\.seq), [2])
+        XCTAssertEqual(box.offer(u(3, .final), busy: true).count, 1)   // the final replaces the held partial
+        XCTAssertTrue(box.held.isEmpty)
+    }
+
+    func testChooser() {
+        let t = Date()
+        var c = LinkChooser()
+        XCTAssertNil(c.next(network: false, bluetooth: true, current: nil, connecting: false, now: t))
+        XCTAssertEqual(c.next(network: false, bluetooth: true, current: nil, connecting: false, now: t + 5), .bluetooth)
+        // Network appears: wait until it has been there a while.
+        XCTAssertNil(c.next(network: true, bluetooth: true, current: .bluetooth, connecting: false, now: t + 10))
+        XCTAssertEqual(c.next(network: true, bluetooth: true, current: .bluetooth, connecting: false, now: t + 15), .network)
+        // It fails: straight back to Bluetooth, and stay there for a while.
+        c.connectionFailed(.network, now: t + 27)
+        XCTAssertEqual(c.next(network: true, bluetooth: true, current: nil, connecting: false, now: t + 28), .bluetooth)
+        XCTAssertNil(c.next(network: true, bluetooth: true, current: .bluetooth, connecting: false, now: t + 40))
+        XCTAssertEqual(c.next(network: true, bluetooth: true, current: .bluetooth, connecting: false, now: t + 80), .network)
+        XCTAssertEqual(c.preferred([.network, .bluetooth], now: t + 30), .bluetooth)
+        XCTAssertEqual(c.preferred([.network, .bluetooth], now: t + 100), .network)
+        // Without Bluetooth, keep trying the network.
+        var d = LinkChooser()
+        d.connectionFailed(.network, now: t)
+        XCTAssertEqual(d.next(network: true, bluetooth: false, current: nil, connecting: false, now: t + 3), .network)
+    }
+
+    func testMergeDiscovery() {
+        let id = UUID()
+        let both = DiscoveredMac.merge(network: [DiscoveredMac(name: "Studio MacBook Pro")], bluetooth: [id: "Studio MacB"], paired: [])
+        XCTAssertEqual(both.map(\.bluetoothID), [id])
+        let ble = DiscoveredMac.merge(network: [], bluetooth: [id: "Studio MacB"], paired: ["Studio MacBook Pro"])
+        XCTAssertEqual(ble.map(\.name), ["Studio MacBook Pro"])
+        XCTAssertEqual(ble[0].routes, [.bluetooth])
+    }
+
+    /// The whole protocol over chunked links: pairing, then a streamed message as deltas.
+    func testProtocolOverChunkedLink() throws {
+        let server = MirrorServer(macName: "TestMac")
+        let (mac, phone, run) = pair(chunk: 185)
+        server.accept(mac)
+        let code = server.beginPairing()
+        let key = MirrorCrypto.key(fromCode: code)
+        var replies: [Data] = []
+        phone.onFrame = { replies.append($0) }
+        phone.send(Data([0]) + (try MirrorCrypto.seal(JSONEncoder().encode(PairedDevice(id: "ble-test", name: "P")), key: key)))
+        run()
+        defer { server.forget("ble-test") }
+        XCTAssertEqual(replies.first?.first, 0)
+        let session = SymmetricKey(data: try MirrorCrypto.open(try XCTUnwrap(replies.first).dropFirst(), key: key))
+        let resume = ClientMessage.resume(epoch: "", lastSeq: 0, version: Wire.version, minVersion: Wire.minVersion)
+        phone.send(try MirrorCrypto.seal(JSONEncoder().encode(resume), key: session))
+        run()
+        replies = []
+        let start = String(repeating: "word ", count: 100)
+        server.publish(regionID: "r", kind: .partial, messageID: 1, text: start)
+        server.publish(regionID: "r", kind: .final, messageID: 1, text: start + "end")
+        server.endPairing()   // waits for the server queue
+        run()
+        var deltas = DeltaState()
+        var texts: [String] = []
+        for f in replies {
+            let msg = try JSONDecoder().decode(ServerMessage.self, from: Packing.unpack(MirrorCrypto.open(f, key: session)))
+            if case .update(let u) = msg { texts.append(try deltas.decode(u).text) }
+        }
+        XCTAssertEqual(texts, [start, start + "end"])
     }
 }

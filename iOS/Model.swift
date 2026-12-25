@@ -34,12 +34,19 @@ final class Model: ObservableObject {
     @Published var selected: String?
     @AppStorage("keepAwake") var keepAwake = true
     @AppStorage("historyLimit") var historyLimit = 200
+    @AppStorage("bluetooth") var bluetooth = true
+    private var chooser = LinkChooser()
+    /// The route of the current or last attempt.
+    private var route: Route?
+    private var ticker: Timer?
+    private var spokenLink: LinkKind = .none
+    /// Moving from one link to another while connected, so "Connected" is not said again.
+    private var switching = false
 
     let client = MirrorClient(deviceName: UIDevice.current.name)
     private let synth = AVSpeechSynthesizer()
     private var spoken: Set<String> = []
     private var lastStatus: [String: RegionStatus] = [:]
-    private var reconnect: DispatchWorkItem?
     private var target: DiscoveredMac?
     /// Set on a protocol version mismatch, which stops automatic reconnecting until the person retries.
     private var incompatible: String?
@@ -56,9 +63,13 @@ final class Model: ObservableObject {
         client.onLink = { [weak self] k in
             guard let self, k != self.link else { return }
             self.link = k
-            if k != .none, case .connected = self.state { self.say("Now on \(k.rawValue)") }
+            self.announceLink()
         }
         client.startBrowsing()
+        client.setBluetooth(bluetooth)
+        ticker = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.chooseLink() }
+        }
     }
 
     private func saveSettings() {
@@ -71,40 +82,67 @@ final class Model: ObservableObject {
 
     private func macsChanged(_ list: [DiscoveredMac]) {
         macs = list
-        guard case .connected = state else {
-            if case .connecting = state { return }
-            if incompatible != nil || disconnected { return }
-            if case .needsPairing = state { return }
-            if let m = list.first(where: { client.isPaired(with: $0.name) }) { connect(m) }
-            return
-        }
+        chooseLink()
+    }
+
+    /// Connects, reconnects and moves between links. `LinkChooser` makes the decisions.
+    private func chooseLink() {
+        if incompatible != nil || disconnected { return }
+        if case .needsPairing = state { return }
+        // The Mac last used, or any paired one.
+        let paired = macs.filter { client.isPaired(with: $0.name) }
+        guard let mac = paired.first(where: { $0.name == target?.name }) ?? paired.first else { return }
+        var current: Route?
+        var connecting = false
+        if case .connected = state { current = route }
+        if case .connecting = state { connecting = true }
+        guard let next = chooser.next(network: mac.routes.contains(.network), bluetooth: mac.routes.contains(.bluetooth),
+                                      current: current, connecting: connecting) else { return }
+        switching = current != nil
+        start(mac, over: next)
+    }
+
+    private func start(_ m: DiscoveredMac, over r: Route, code: String? = nil) {
+        target = m
+        route = r
+        state = .connecting(m.name)
+        client.connect(m, over: r, code: code)
     }
 
     func connect(_ m: DiscoveredMac) {
         incompatible = nil
         disconnected = false
         pairingInProgress = false
-        target = m
-        client.resume(m)
+        start(m, over: chooser.preferred(m.routes))
     }
 
     func pair(_ m: DiscoveredMac, code: String) {
         incompatible = nil
         disconnected = false
         pairingInProgress = true
-        target = m
-        client.pair(with: m, code: code)
+        start(m, over: chooser.preferred(m.routes), code: code)
     }
 
     func disconnect() {
         target = nil; disconnected = true
-        reconnect?.cancel()
-        client.disconnect(); state = .idle; link = .none
+        client.disconnect(); state = .idle; link = .none; spokenLink = .none
+    }
+
+    func setBluetooth(_ on: Bool) {
+        bluetooth = on
+        client.setBluetooth(on)
+        if !on && route == .bluetooth { client.disconnect(); state = .idle; link = .none }
     }
 
     /// Called when the app comes back to the front.
     func becameActive() {
         client.restartBrowsing()
+    }
+
+    private func announceLink() {
+        guard case .connected = state, link != .none, link != spokenLink else { return }
+        if spokenLink != .none || link == .bluetooth { say("Now on \(link.rawValue)") }
+        spokenLink = link
     }
 
     private func connectionChanged(_ s: MirrorClient.ConnectionState) {
@@ -114,33 +152,24 @@ final class Model: ObservableObject {
         switch s {
         case .connected(let n):
             pairingInProgress = false
-            if was != s { say("Connected to \(n)") }
+            if let route { chooser.connectionSucceeded(route) }
+            if was != s && !switching { say("Connected to \(n)") }
+            switching = false
+            announceLink()
         case .needsPairing(let n):
             say("\(n) needs pairing again")
         case .incompatible(let m):
             target = nil
-            reconnect?.cancel()
             incompatible = m
             say(m)
         case .failed, .idle:
+            if let route { chooser.connectionFailed(route) }
             if case .connected = was { say("Connection lost") }
+            switching = false
             // The pairing sheet has closed by now, so say why it failed.
             if pairingInProgress, case .failed(let m) = s { pairingInProgress = false; say(m) }
-            scheduleReconnect()
         default: break
         }
-    }
-
-    private func scheduleReconnect() {
-        reconnect?.cancel()
-        guard let t = target, client.isPaired(with: t.name) else { return }
-        let w = DispatchWorkItem { [weak self] in
-            guard let self, let m = self.macs.first(where: { $0.name == t.name }) else { return }
-            if case .connected = self.state { return }
-            self.client.resume(m)
-        }
-        reconnect = w
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: w)
     }
 
     // MARK: messages

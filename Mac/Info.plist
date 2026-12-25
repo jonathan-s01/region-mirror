@@ -20,6 +20,8 @@
 	<string>1</string>
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Region Mirror uses Bluetooth to reach your phone when the network cannot.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_regionmirror._tcp</string>

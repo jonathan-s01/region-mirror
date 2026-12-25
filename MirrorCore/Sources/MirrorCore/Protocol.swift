@@ -55,6 +55,8 @@ public struct Update: Codable, Equatable, Sendable, Identifiable {
     public var time: Double
     /// True when sent as catch-up after a reconnect. The phone must not read these aloud.
     public var replay: Bool
+    /// Compact links only: keep this many characters of the message's last text, then add `text`.
+    public var keep: Int?
     public var id: UInt64 { seq }
     public init(seq: UInt64, regionID: String, kind: Kind, messageID: Int, text: String, time: Double, replay: Bool = false) {
         self.seq = seq; self.regionID = regionID; self.kind = kind

@@ -18,6 +18,7 @@ final class AppState: ObservableObject {
     @AppStorage("stability") var stability = 1.5
     @AppStorage("ocrEnabled") var ocrEnabled = true
     @AppStorage("announceOnMac") var announceOnMac = true
+    @AppStorage("bluetooth") var bluetooth = true
 
     let server = MirrorServer(macName: Host.current().localizedName ?? "Mac")
     private var timer: Timer?
@@ -59,6 +60,7 @@ final class AppState: ObservableObject {
         activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
                                                          reason: "Reading marked regions")
         do { try server.start() } catch { serverState = "Failed: \(error.localizedDescription)" }
+        server.setBluetooth(bluetooth)
 
         load()
         restartTimer()

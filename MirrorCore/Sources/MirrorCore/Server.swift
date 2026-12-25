@@ -14,6 +14,7 @@ public final class MirrorServer {
     public let macName: String
     private let queue = DispatchQueue(label: "regionmirror.server")
     private var listener: NWListener?
+    private var bluetooth: BLEPeripheral?
     private var sessions: [ObjectIdentifier: Session] = [:]
     private var pairing: (window: PairingWindow, key: SymmetricKey)?
     private var pinger: DispatchSourceTimer?
@@ -91,12 +92,24 @@ public final class MirrorServer {
         }
     }
 
+    /// Turns the Bluetooth fallback on or off. Turning it on asks for Bluetooth permission the first time.
+    public func setBluetooth(_ on: Bool) {
+        queue.async {
+            if on, self.bluetooth == nil {
+                self.bluetooth = BLEPeripheral(macName: self.macName, queue: self.queue) { [weak self] in self?.accept($0) }
+            } else if !on {
+                self.bluetooth?.stop(); self.bluetooth = nil
+            }
+        }
+    }
+
     public var boundPort: NWEndpoint.Port? { listener?.port }
 
     public func stop() {
         queue.sync {
             stopped = true
             pinger?.cancel(); pinger = nil
+            bluetooth?.stop(); bluetooth = nil
             listener?.cancel(); listener = nil
             sessions.values.forEach { $0.fc.cancel() }
             sessions.removeAll()
@@ -148,17 +161,20 @@ public final class MirrorServer {
     // MARK: connections
 
     fileprivate final class Session {
-        let fc: FramedConnection
+        let fc: FrameLink
+        var deltas = DeltaState()
+        var outbox = Outbox()
         var key: SymmetricKey?
         var deviceName = ""
         var gotFirst = false
         /// Set once catch-up has been sent, so live updates cannot overtake it.
         var live = false
-        init(_ fc: FramedConnection) { self.fc = fc }
+        init(_ fc: FrameLink) { self.fc = fc }
     }
 
-    private func accept(_ c: NWConnection) {
-        let fc = FramedConnection(c)
+    private func accept(_ c: NWConnection) { accept(FramedConnection(c)) }
+
+    func accept(_ fc: FrameLink) {
         let s = Session(fc)
         let id = ObjectIdentifier(s)
         sessions[id] = s
@@ -168,6 +184,13 @@ public final class MirrorServer {
         }
         fc.onClose = { [weak self] _ in
             self?.queue.async { self?.sessions[id] = nil; self?.notifyDevices() }
+        }
+        fc.onDrain = { [weak self, weak s] in
+            // Not from inside the send that drained the link.
+            self?.queue.async {
+                guard let self, let s, !s.fc.isBusy else { return }
+                s.outbox.drain().forEach { self.transmit($0, to: s) }
+            }
         }
         fc.start(queue: queue)
         // Drop connections that never say who they are.
@@ -260,8 +283,17 @@ public final class MirrorServer {
     }
 
     private func send(_ m: ServerMessage, to s: Session) {
-        guard let key = s.key, let d = try? Coding.enc.encode(m), let sealed = try? MirrorCrypto.seal(d, key: key) else { return }
-        s.fc.send(sealed)
+        guard s.fc.compact else { transmit(m, to: s); return }
+        s.outbox.offer(m, busy: s.fc.isBusy).forEach { transmit($0, to: s) }
+    }
+
+    private func transmit(_ m: ServerMessage, to s: Session) {
+        guard let key = s.key else { return }
+        var m = m
+        if s.fc.compact, case .update(let u) = m { m = .update(s.deltas.encode(u)) }
+        guard var d = try? Coding.enc.encode(m) else { return }
+        if s.fc.compact { d = Packing.pack(d) }
+        if let sealed = try? MirrorCrypto.seal(d, key: key) { s.fc.send(sealed) }
     }
 
     private func broadcast(_ m: ServerMessage) {

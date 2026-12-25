@@ -7,10 +7,10 @@ Test on real devices, then review the two draft pull requests.
 - Branch `spec-gaps`: protocol version, Next region rotor, Share action, configurable hotkeys, reliability fixes. MirrorCore tests pass and both schemes build.
 
 ## In progress
-- Branch `bluetooth-fallback` (spec 5.2), cut from `spec-gaps`.
+Nothing. Branch `bluetooth-fallback` (spec 5.2) is built, unit tested and compiles; its CoreBluetooth code has never run.
 
 ## Next steps
-1. Test on real devices (nothing here has been run on one since these changes).
+1. Test on real devices: mark, pair and read over the network, then Bluetooth with Wi-Fi off.
 
 ## Open questions
 - Does VoiceOver offer the window-level "Next region" rotor? If not, the Next region action still works.
