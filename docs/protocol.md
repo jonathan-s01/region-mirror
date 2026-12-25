@@ -18,3 +18,6 @@ Each side sends its `version` and the oldest version it accepts (`minVersion`). 
 
 ## Catch-up
 `seq` rises by one per update within one `epoch` (one run of the Mac app). On `resume` the Mac replays, with `replay: true`, updates after `lastSeq`; all it still holds if the epoch differs.
+
+## Bluetooth
+Same frames and messages, cut into GATT packets (see docs/plans/bluetooth-fallback.md). The Mac may send a message's plaintext as `0x01` + zlib (raw deflate), and may set `keep` on an update: keep that many Unicode scalars of the message's previous text on this connection, then append `text`. Both ends remember the last 200 messages per connection.

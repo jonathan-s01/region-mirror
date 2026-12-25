@@ -18,6 +18,8 @@
 	<string>1.0</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Region Mirror uses Bluetooth to reach your Mac when the network cannot.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_regionmirror._tcp</string>

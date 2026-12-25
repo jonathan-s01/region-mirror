@@ -45,3 +45,7 @@
 ## 2026-12-24: "Next region" is a UIKit rotor plus actions
 - Decision: a custom rotor on the window that changes the region shown, with Next region and Previous region actions as well.
 - Reason: SwiftUI rotors only move between elements already on screen, and on iPhone other regions are not.
+
+## 2026-12-24: Bluetooth fallback design
+- Decision: one GATT service with the Mac as peripheral; the existing protocol and encryption over chunks; zlib and end-only updates on Bluetooth; the network is preferred, with 5 s grace and 45 s backoff.
+- Reason: spec 5.2 and 5.5, with the logic in MirrorCore so it can be tested without devices.

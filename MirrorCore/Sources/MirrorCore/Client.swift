@@ -5,9 +5,25 @@ import CryptoKit
 public struct DiscoveredMac: Identifiable, Hashable {
     public var id: String { name }
     public let name: String
-    public let endpoint: NWEndpoint
-    public static func == (a: Self, b: Self) -> Bool { a.name == b.name }
-    public func hash(into h: inout Hasher) { h.combine(name) }
+    public var endpoint: NWEndpoint?
+    public var bluetoothID: UUID?
+
+    public init(name: String, endpoint: NWEndpoint? = nil, bluetoothID: UUID? = nil) {
+        self.name = name; self.endpoint = endpoint; self.bluetoothID = bluetoothID
+    }
+
+    public var routes: [Route] { (endpoint == nil ? [] : [.network]) + (bluetoothID == nil ? [] : [.bluetooth]) }
+
+    /// One entry per Mac. A Bluetooth name may be cut short, so it matches any full name it starts.
+    public static func merge(network: [DiscoveredMac], bluetooth: [UUID: String], paired: [String]) -> [DiscoveredMac] {
+        var out = network
+        for (id, short) in bluetooth.sorted(by: { $0.key.uuidString < $1.key.uuidString }) {
+            let fits = { (full: String) in full == short || (short.utf8.count >= 8 && full.hasPrefix(short)) }
+            if let i = out.firstIndex(where: { fits($0.name) }) { out[i].bluetoothID = id }
+            else { out.append(DiscoveredMac(name: paired.first(where: fits) ?? short, bluetoothID: id)) }
+        }
+        return out.sorted { $0.name < $1.name }
+    }
 }
 
 public enum LinkKind: String, Sendable {
@@ -15,6 +31,7 @@ public enum LinkKind: String, Sendable {
     case wifi = "Wi-Fi network"
     case wired = "wired network"
     case other = "network"
+    case bluetooth = "Bluetooth"
     case none = "no link"
 }
 
@@ -22,7 +39,12 @@ public enum LinkKind: String, Sendable {
 public final class MirrorClient {
     private let queue = DispatchQueue(label: "regionmirror.client")
     private var browser: NWBrowser?
-    private var fc: FramedConnection?
+    private var fc: FrameLink?
+    private var central: BLECentral?
+    private var networkMacs: [DiscoveredMac] = []
+    private var bluetoothMacs: [UUID: String] = [:]
+    private var deltas = DeltaState()
+    private static let pairedKey = "RegionMirror.pairedMacs"
     private var key: SymmetricKey?
     private var pendingPair: (code: String, name: String)?
     private var macName = ""
@@ -54,7 +76,17 @@ public final class MirrorClient {
 
     public func isPaired(with mac: String) -> Bool { KeyStore.get(account: "mac.\(mac)") != nil }
 
-    public func forget(_ mac: String) { KeyStore.delete(account: "mac.\(mac)") }
+    public func forget(_ mac: String) {
+        KeyStore.delete(account: "mac.\(mac)")
+        UserDefaults.standard.set(pairedNames.filter { $0 != mac }, forKey: Self.pairedKey)
+    }
+
+    /// Kept to recognise a Mac whose Bluetooth name is cut short.
+    private var pairedNames: [String] { UserDefaults.standard.stringArray(forKey: Self.pairedKey) ?? [] }
+
+    private func remember(_ mac: String) {
+        if !pairedNames.contains(mac) { UserDefaults.standard.set(pairedNames + [mac], forKey: Self.pairedKey) }
+    }
 
     public func startBrowsing() {
         guard browser == nil else { return }
@@ -66,7 +98,8 @@ public final class MirrorClient {
                 if case .service(let name, _, _, _) = $0.endpoint { return DiscoveredMac(name: name, endpoint: $0.endpoint) }
                 return nil
             }.sorted { $0.name < $1.name }
-            DispatchQueue.main.async { self?.onMacs?(macs) }
+            self?.networkMacs = macs
+            self?.reportMacs()
         }
         b.start(queue: queue)
         browser = b
@@ -74,117 +107,157 @@ public final class MirrorClient {
 
     public func stopBrowsing() { browser?.cancel(); browser = nil }
 
-    /// Browsing can die while the app is suspended, so start it afresh on return.
-    public func restartBrowsing() { stopBrowsing(); startBrowsing() }
-
-    /// Connect and pair with the code shown on the Mac.
-    public func pair(with mac: DiscoveredMac, code: String) {
-        connect(endpoint: mac.endpoint, name: mac.name, code: code)
+    private func reportMacs() {
+        let macs = DiscoveredMac.merge(network: networkMacs, bluetooth: bluetoothMacs, paired: pairedNames)
+        main { self.onMacs?(macs) }
     }
 
-    /// Reconnect to a Mac that is already paired.
-    public func resume(_ mac: DiscoveredMac) {
-        connect(endpoint: mac.endpoint, name: mac.name, code: nil)
-    }
-
-    public func connect(endpoint: NWEndpoint, name: String, code: String?) {
-        disconnect()
+    /// Turns the Bluetooth fallback on or off. Turning it on asks for Bluetooth permission the first time.
+    public func setBluetooth(_ on: Bool) {
         queue.async {
-            self.macName = name
-            let fc = FramedConnection(NWConnection(to: endpoint, using: .mirror()))
-            self.fc = fc
-            var codeKey: SymmetricKey?
-            if let code { codeKey = MirrorCrypto.key(fromCode: code) }
-            var stage = 0
-            self.main { self.onConnection?(.connecting(name)) }
-            fc.onPath = { [weak self] p in
-                let k = Self.link(p)
-                self?.main { self?.onLink?(k) }
+            if on, self.central == nil {
+                let c = BLECentral(queue: self.queue)
+                c.onFound = { [weak self] found in self?.bluetoothMacs = found; self?.reportMacs() }
+                self.central = c
+            } else if !on {
+                self.central = nil
+                self.bluetoothMacs = [:]
+                self.reportMacs()
             }
-            fc.onReady = { [weak self] in
-                guard let self else { return }
-                do {
-                    if let codeKey {
-                        let hello = try Coding.enc.encode(PairedDevice(id: self.deviceID, name: self.deviceName))
-                        fc.send(Data([0]) + (try MirrorCrypto.seal(hello, key: codeKey)))
-                    } else if let raw = KeyStore.get(account: "mac.\(name)") {
-                        let k = SymmetricKey(data: raw)
-                        let msg = try Coding.enc.encode(self.resumeMessage())
-                        fc.send(Data([1]) + Data(self.deviceID.utf8) + (try MirrorCrypto.seal(msg, key: k)))
-                        self.key = k
-                    } else {
-                        self.main { self.onConnection?(.needsPairing(name)) }
-                        self.fc = nil
-                        fc.onClose = nil
-                        fc.cancel()
-                    }
-                } catch { fc.cancel() }
-            }
-            fc.onFrame = { [weak self] data in
-                guard let self, self.fc === fc else { return }
-                self.liveness.heard(ping: false)
-                if stage == 0 {
-                    stage = 1
-                    guard let status = data.first else { fc.cancel(); return }
-                    switch status {
-                    case 0x00:
-                        guard let codeKey, let raw = try? MirrorCrypto.open(data.dropFirst(), key: codeKey) else { fc.cancel(); return }
-                        KeyStore.set(raw, account: "mac.\(name)")
-                        let k = SymmetricKey(data: raw)
-                        self.key = k
-                        self.sendSealed(self.resumeMessage())
-                    case 0x01: break
-                    default:
-                        self.main { self.onConnection?(codeKey == nil ? .needsPairing(name) : .failed("Wrong or expired code")) }
-                        self.fc = nil
-                        fc.onClose = nil
-                        fc.cancel()
-                        return
-                    }
-                    self.liveness.authenticated = true
-                    self.main { self.onConnection?(.connected(name)) }
-                    return
-                }
-                guard let key = self.key, let plain = try? MirrorCrypto.open(data, key: key),
-                      let msg = try? Coding.dec.decode(ServerMessage.self, from: plain) else { return }
-                switch msg {
-                case .hello(let ep, _, _, let v, let m):
-                    let compat = Compatibility.check(peerVersion: v, peerMinVersion: m)
-                    guard compat == .ok else {
-                        let text = compat == .peerTooNew
-                            ? "\(name) runs a newer version. Update Region Mirror on this device."
-                            : "\(name) runs an older version. Update Region Mirror on the Mac."
-                        self.fc = nil
-                        fc.onClose = nil
-                        fc.cancel()
-                        self.main { self.onLink?(.none); self.onConnection?(.incompatible(text)) }
-                        return
-                    }
-                    self.cursor.hello(epoch: ep)
-                case .update(let u):
-                    self.cursor.saw(u.seq)
-                case .ping:
-                    self.liveness.heard(ping: true)
-                    self.sendSealed(.ping)
-                    return
-                default: break
-                }
-                self.main { self.onServer?(msg) }
-            }
-            fc.onClose = { [weak self] err in
-                guard let self, self.fc === fc else { return }
-                self.fc = nil
-                self.main {
-                    self.onLink?(.none)
-                    self.onConnection?(err == nil ? .idle : .failed("Connection lost"))
-                }
-            }
-            fc.start(queue: self.queue)
-            self.watch(fc)
         }
     }
 
-    private func watch(_ watched: FramedConnection) {
+    /// Browsing can die while the app is suspended, so start it afresh on return.
+    public func restartBrowsing() {
+        stopBrowsing(); startBrowsing()
+        queue.async { self.central?.restart() }
+    }
+
+    /// Connect over `route`, pairing first if a code is given.
+    public func connect(_ mac: DiscoveredMac, over route: Route, code: String? = nil) {
+        disconnect()
+        queue.async {
+            switch route {
+            case .network:
+                guard let e = mac.endpoint else { break }
+                self.open(FramedConnection(NWConnection(to: e, using: .mirror())), name: mac.name, code: code)
+                return
+            case .bluetooth:
+                guard let id = mac.bluetoothID, let link = self.central?.open(id) else { break }
+                self.open(link, name: mac.name, code: code)
+                return
+            }
+            self.main { self.onConnection?(.failed("Could not connect")) }
+        }
+    }
+
+    public func connect(endpoint: NWEndpoint, name: String, code: String?) {
+        connect(DiscoveredMac(name: name, endpoint: endpoint), over: .network, code: code)
+    }
+
+    private func open(_ link: FrameLink, name shortName: String, code: String?) {
+        var name = shortName
+        let fc = link
+        self.fc = fc
+        self.deltas = DeltaState()
+        var codeKey: SymmetricKey?
+        if let code { codeKey = MirrorCrypto.key(fromCode: code) }
+        var stage = 0
+        self.main { self.onConnection?(.connecting(name)) }
+        fc.onKind = { [weak self] k in self?.main { self?.onLink?(k) } }
+        fc.onActivity = { [weak self] in self?.liveness.heard(ping: false) }
+        fc.onReady = { [weak self] in
+            guard let self else { return }
+            if let full = fc.peerName { name = full }
+            self.macName = name
+            do {
+                if let codeKey {
+                    let hello = try Coding.enc.encode(PairedDevice(id: self.deviceID, name: self.deviceName))
+                    fc.send(Data([0]) + (try MirrorCrypto.seal(hello, key: codeKey)))
+                } else if let raw = KeyStore.get(account: "mac.\(name)") {
+                    let k = SymmetricKey(data: raw)
+                    let msg = try Coding.enc.encode(self.resumeMessage())
+                    fc.send(Data([1]) + Data(self.deviceID.utf8) + (try MirrorCrypto.seal(msg, key: k)))
+                    self.key = k
+                } else {
+                    self.main { self.onConnection?(.needsPairing(name)) }
+                    self.fc = nil
+                    fc.onClose = nil
+                    fc.cancel()
+                }
+            } catch { fc.cancel() }
+        }
+        fc.onFrame = { [weak self] data in
+            guard let self, self.fc === fc else { return }
+            self.liveness.heard(ping: false)
+            if stage == 0 {
+                stage = 1
+                guard let status = data.first else { fc.cancel(); return }
+                switch status {
+                case 0x00:
+                    guard let codeKey, let raw = try? MirrorCrypto.open(data.dropFirst(), key: codeKey) else { fc.cancel(); return }
+                    KeyStore.set(raw, account: "mac.\(name)")
+                    self.remember(name)
+                    let k = SymmetricKey(data: raw)
+                    self.key = k
+                    self.sendSealed(self.resumeMessage())
+                case 0x01: break
+                default:
+                    self.main { self.onConnection?(codeKey == nil ? .needsPairing(name) : .failed("Wrong or expired code")) }
+                    self.fc = nil
+                    fc.onClose = nil
+                    fc.cancel()
+                    return
+                }
+                self.liveness.authenticated = true
+                self.main { self.onConnection?(.connected(name)) }
+                return
+            }
+            guard let key = self.key, let packed = try? MirrorCrypto.open(data, key: key),
+                  let plain = try? Packing.unpack(packed),
+                  var msg = try? Coding.dec.decode(ServerMessage.self, from: plain) else { return }
+            if case .update(let u) = msg {
+                // A delta that does not fit means the two ends disagree. Reconnecting starts afresh.
+                guard let whole = try? self.deltas.decode(u) else { fc.cancel(); return }
+                msg = .update(whole)
+            }
+            switch msg {
+            case .hello(let ep, _, _, let v, let m):
+                let compat = Compatibility.check(peerVersion: v, peerMinVersion: m)
+                guard compat == .ok else {
+                    let text = compat == .peerTooNew
+                        ? "\(name) runs a newer version. Update Region Mirror on this device."
+                        : "\(name) runs an older version. Update Region Mirror on the Mac."
+                    self.fc = nil
+                    fc.onClose = nil
+                    fc.cancel()
+                    self.main { self.onLink?(.none); self.onConnection?(.incompatible(text)) }
+                    return
+                }
+                self.cursor.hello(epoch: ep)
+            case .update(let u):
+                self.cursor.saw(u.seq)
+            case .ping:
+                self.liveness.heard(ping: true)
+                self.sendSealed(.ping)
+                return
+            default: break
+            }
+            self.main { self.onServer?(msg) }
+        }
+        fc.onClose = { [weak self] err in
+            guard let self, self.fc === fc else { return }
+            self.fc = nil
+            self.main {
+                self.onLink?(.none)
+                self.onConnection?(err == nil ? .idle : .failed("Connection lost"))
+            }
+        }
+        fc.start(queue: self.queue)
+        self.watch(fc)
+    }
+
+    private func watch(_ watched: FrameLink) {
         watchdog?.cancel()
         liveness = Liveness()
         let t = DispatchSource.makeTimerSource(queue: queue)
@@ -213,6 +286,7 @@ public final class MirrorClient {
         queue.sync {
             watchdog?.cancel(); watchdog = nil
             let f = fc; fc = nil
+            f?.onActivity = nil
             f?.onClose = nil
             f?.cancel()
         }

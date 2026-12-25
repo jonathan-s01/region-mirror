@@ -99,6 +99,8 @@ struct SettingsView: View {
             Toggle("Allow screen capture (OCR) fallback", isOn: $state.ocrEnabled)
             Button("Request screen recording permission") { OCR.requestAccess() }
             Toggle("Speak status changes on this Mac", isOn: $state.announceOnMac)
+            Toggle("Use Bluetooth when a phone cannot connect over the network", isOn: $state.bluetooth)
+                .onChange(of: state.bluetooth) { _, on in state.server.setBluetooth(on) }
             ForEach(HotkeyAction.allCases, id: \.self) { HotkeyEditor(action: $0) }
             Text("Server: \(state.serverState)").font(.caption)
         }

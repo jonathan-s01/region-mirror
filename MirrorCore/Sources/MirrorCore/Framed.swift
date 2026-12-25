@@ -2,13 +2,18 @@ import Foundation
 import Network
 
 /// An NWConnection that sends and receives length-prefixed frames.
-final class FramedConnection {
+final class FramedConnection: FrameLink {
     let conn: NWConnection
     private var buffer = FrameBuffer()
     var onFrame: ((Data) -> Void)?
     var onClose: ((Error?) -> Void)?
     var onReady: (() -> Void)?
-    var onPath: ((NWPath) -> Void)?
+    var onKind: ((LinkKind) -> Void)?
+    var onActivity: (() -> Void)?
+    var onDrain: (() -> Void)?
+    var compact: Bool { false }
+    var isBusy: Bool { false }
+    var peerName: String? { nil }
     private var closed = false
 
     init(_ conn: NWConnection) { self.conn = conn }
@@ -23,7 +28,7 @@ final class FramedConnection {
             default: break
             }
         }
-        conn.pathUpdateHandler = { [weak self] p in self?.onPath?(p) }
+        conn.pathUpdateHandler = { [weak self] p in self?.onKind?(MirrorClient.link(p)) }
         conn.start(queue: queue)
     }
 
@@ -45,7 +50,7 @@ final class FramedConnection {
     private func receive() {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
             guard let self else { return }
-            if let data { self.buffer.append(data) }
+            if let data { self.buffer.append(data); self.onActivity?() }
             do {
                 while let f = try self.buffer.next() { self.onFrame?(f) }
             } catch { self.conn.cancel(); return }
