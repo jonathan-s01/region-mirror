@@ -1,6 +1,6 @@
 # Region Mirror
 
-Mark parts of any Mac window and read their new text on an iPhone or iPad. Built from `Region Mirror spec (1).md` v0.2. Working name.
+Mark parts of any Mac window and read their new text on an iPhone or iPad. Built from `docs/spec.md` v0.2. Working name.
 
 ## Built
 - M0: mark a region, track it with Accessibility (observer plus polling), print changes (debug builds log to the console).
