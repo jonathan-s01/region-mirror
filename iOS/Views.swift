@@ -13,6 +13,7 @@ struct RootView: View {
     @EnvironmentObject var model: Model
     @State private var showConnect = false
     @State private var showSettings = false
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         NavigationSplitView {
@@ -39,6 +40,7 @@ struct RootView: View {
                 Text("Pick a region").foregroundStyle(.secondary)
             }
         }
+        .onChange(of: scenePhase) { _, p in if p == .active { model.becameActive() } }
         .background(RegionRotor { model.stepRegion($0) })
         .sheet(isPresented: $showConnect) { ConnectView() }
         .sheet(isPresented: $showSettings) { SettingsSheet() }
@@ -200,12 +202,12 @@ struct ConnectView: View {
                     if model.macs.isEmpty { Text("Searching… Make sure Region Mirror is running on the Mac.").foregroundStyle(.secondary) }
                     ForEach(model.macs) { mac in
                         Button {
-                            if model.client.isPaired(with: mac.name) { model.connect(mac); dismiss() } else { pairing = mac }
+                            if model.client.isPaired(with: mac.name) && !rejected(mac) { model.connect(mac); dismiss() } else { pairing = mac }
                         } label: {
                             HStack {
                                 Text(mac.name)
                                 Spacer()
-                                Text(model.client.isPaired(with: mac.name) ? "Paired" : "Needs code").foregroundStyle(.secondary)
+                                Text(model.client.isPaired(with: mac.name) && !rejected(mac) ? "Paired" : "Needs code").foregroundStyle(.secondary)
                             }
                         }
                         .swipeActions { if model.client.isPaired(with: mac.name) {
@@ -229,6 +231,9 @@ struct ConnectView: View {
             .toolbar { Button("Done") { dismiss() } }
         }
     }
+
+    /// The Mac refused the saved key, so a new code is needed.
+    private func rejected(_ mac: DiscoveredMac) -> Bool { model.state == .needsPairing(mac.name) }
 }
 
 struct SettingsSheet: View {

@@ -10,6 +10,9 @@ final class AppState: ObservableObject {
     @Published var connected: [String] = []
     @Published var serverState = "Starting"
     @Published var pairingCode: String?
+    /// Why the last code stopped working, if nobody paired with it.
+    @Published var pairingProblem: String?
+    private var activity: NSObjectProtocol?
 
     @AppStorage("pollMs") var pollMs = 250
     @AppStorage("stability") var stability = 1.5
@@ -45,8 +48,16 @@ final class AppState: ObservableObject {
                 ? "\(name) runs a newer version. Update Region Mirror on this Mac."
                 : "\(name) runs an older version. Update Region Mirror on that device.")
         }
+        server.onPairingEnded = { [weak self] reason in
+            self?.pairingCode = nil
+            self?.pairingProblem = reason
+            Speech.say(reason)
+        }
         server.onState = { [weak self] s in self?.serverState = s }
         server.onResendRequest = { [weak self] id in self?.regions.first { $0.id == id }?.resendLatest() }
+        // Without this, App Nap slows the timers of a menu bar app that has no window.
+        activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
+                                                         reason: "Reading marked regions")
         do { try server.start() } catch { serverState = "Failed: \(error.localizedDescription)" }
 
         load()
@@ -108,12 +119,15 @@ final class AppState: ObservableObject {
 
     func restartTimer() {
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: Double(max(100, pollMs)) / 1000, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: Double(max(100, pollMs)) / 1000, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 for r in self.regions { r.stability = self.stability; r.poll() }
             }
         }
+        // Common modes, so reading carries on while a menu or dialog is open.
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
     }
 
     // MARK: regions
@@ -183,6 +197,7 @@ final class AppState: ObservableObject {
     func beginPairing() {
         let code = server.beginPairing()
         pairingCode = code
+        pairingProblem = nil
         Speech.say("Pairing code \(code.map(String.init).joined(separator: " "))")
     }
 }

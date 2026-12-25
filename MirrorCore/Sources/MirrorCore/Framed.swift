@@ -38,6 +38,7 @@ final class FramedConnection {
     private func finish(_ e: Error?) {
         guard !closed else { return }
         closed = true
+        conn.cancel()
         onClose?(e)
     }
 
@@ -52,6 +53,21 @@ final class FramedConnection {
             if isComplete { self.conn.cancel(); return }
             self.receive()
         }
+    }
+}
+
+extension NWParameters {
+    /// TCP over any link, including the direct Apple one, with keepalives so a vanished peer is noticed.
+    static func mirror() -> NWParameters {
+        let tcp = NWProtocolTCP.Options()
+        tcp.enableKeepalive = true
+        tcp.keepaliveIdle = 10
+        tcp.keepaliveInterval = 3
+        tcp.keepaliveCount = 3
+        tcp.noDelay = true
+        let p = NWParameters(tls: nil, tcp: tcp)
+        p.includePeerToPeer = true
+        return p
     }
 }
 

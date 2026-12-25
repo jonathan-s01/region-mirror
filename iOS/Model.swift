@@ -43,6 +43,9 @@ final class Model: ObservableObject {
     private var target: DiscoveredMac?
     /// Set on a protocol version mismatch, which stops automatic reconnecting until the person retries.
     private var incompatible: String?
+    /// Set by Disconnect, so the next Bonjour change does not connect again.
+    private var disconnected = false
+    private var pairingInProgress = false
 
     init() {
         if let d = UserDefaults.standard.data(forKey: "regionSettings"),
@@ -70,7 +73,8 @@ final class Model: ObservableObject {
         macs = list
         guard case .connected = state else {
             if case .connecting = state { return }
-            if incompatible != nil { return }
+            if incompatible != nil || disconnected { return }
+            if case .needsPairing = state { return }
             if let m = list.first(where: { client.isPaired(with: $0.name) }) { connect(m) }
             return
         }
@@ -78,24 +82,41 @@ final class Model: ObservableObject {
 
     func connect(_ m: DiscoveredMac) {
         incompatible = nil
+        disconnected = false
+        pairingInProgress = false
         target = m
         client.resume(m)
     }
 
     func pair(_ m: DiscoveredMac, code: String) {
         incompatible = nil
+        disconnected = false
+        pairingInProgress = true
         target = m
         client.pair(with: m, code: code)
     }
 
-    func disconnect() { target = nil; client.disconnect(); state = .idle }
+    func disconnect() {
+        target = nil; disconnected = true
+        reconnect?.cancel()
+        client.disconnect(); state = .idle; link = .none
+    }
+
+    /// Called when the app comes back to the front.
+    func becameActive() {
+        client.restartBrowsing()
+    }
 
     private func connectionChanged(_ s: MirrorClient.ConnectionState) {
         let was = state
         state = s
         UIApplication.shared.isIdleTimerDisabled = keepAwake && { if case .connected = s { return true }; return false }()
         switch s {
-        case .connected(let n): if was != s { say("Connected to \(n)") }
+        case .connected(let n):
+            pairingInProgress = false
+            if was != s { say("Connected to \(n)") }
+        case .needsPairing(let n):
+            say("\(n) needs pairing again")
         case .incompatible(let m):
             target = nil
             reconnect?.cancel()
@@ -103,6 +124,8 @@ final class Model: ObservableObject {
             say(m)
         case .failed, .idle:
             if case .connected = was { say("Connection lost") }
+            // The pairing sheet has closed by now, so say why it failed.
+            if pairingInProgress, case .failed(let m) = s { pairingInProgress = false; say(m) }
             scheduleReconnect()
         default: break
         }

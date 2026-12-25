@@ -26,8 +26,10 @@ public final class MirrorClient {
     private var key: SymmetricKey?
     private var pendingPair: (code: String, name: String)?
     private var macName = ""
-    private var epoch = ""
-    private var lastSeq: UInt64 = 0
+    /// Held in memory only: a relaunched phone app has an empty feed, so it wants everything again.
+    private var cursor = CatchUpCursor()
+    private var liveness = Liveness()
+    private var watchdog: DispatchSourceTimer?
 
     public let deviceID: String
     public let deviceName: String
@@ -48,8 +50,6 @@ public final class MirrorClient {
         self.deviceName = deviceName
         if let id = UserDefaults.standard.string(forKey: "RegionMirror.deviceID") { deviceID = id }
         else { deviceID = UUID().uuidString; UserDefaults.standard.set(deviceID, forKey: "RegionMirror.deviceID") }
-        epoch = UserDefaults.standard.string(forKey: "RegionMirror.epoch") ?? ""
-        lastSeq = UInt64(UserDefaults.standard.integer(forKey: "RegionMirror.lastSeq"))
     }
 
     public func isPaired(with mac: String) -> Bool { KeyStore.get(account: "mac.\(mac)") != nil }
@@ -74,6 +74,9 @@ public final class MirrorClient {
 
     public func stopBrowsing() { browser?.cancel(); browser = nil }
 
+    /// Browsing can die while the app is suspended, so start it afresh on return.
+    public func restartBrowsing() { stopBrowsing(); startBrowsing() }
+
     /// Connect and pair with the code shown on the Mac.
     public func pair(with mac: DiscoveredMac, code: String) {
         connect(endpoint: mac.endpoint, name: mac.name, code: code)
@@ -88,9 +91,7 @@ public final class MirrorClient {
         disconnect()
         queue.async {
             self.macName = name
-            let params = NWParameters.tcp
-            params.includePeerToPeer = true
-            let fc = FramedConnection(NWConnection(to: endpoint, using: params))
+            let fc = FramedConnection(NWConnection(to: endpoint, using: .mirror()))
             self.fc = fc
             var codeKey: SymmetricKey?
             if let code { codeKey = MirrorCrypto.key(fromCode: code) }
@@ -118,7 +119,8 @@ public final class MirrorClient {
                 } catch { fc.cancel() }
             }
             fc.onFrame = { [weak self] data in
-                guard let self else { return }
+                guard let self, self.fc === fc else { return }
+                self.liveness.heard(ping: false)
                 if stage == 0 {
                     stage = 1
                     guard let status = data.first else { fc.cancel(); return }
@@ -137,6 +139,7 @@ public final class MirrorClient {
                         fc.cancel()
                         return
                     }
+                    self.liveness.authenticated = true
                     self.main { self.onConnection?(.connected(name)) }
                     return
                 }
@@ -155,13 +158,13 @@ public final class MirrorClient {
                         self.main { self.onLink?(.none); self.onConnection?(.incompatible(text)) }
                         return
                     }
-                    self.epoch = ep
-                    UserDefaults.standard.set(ep, forKey: "RegionMirror.epoch")
+                    self.cursor.hello(epoch: ep)
                 case .update(let u):
-                    if u.seq > self.lastSeq {
-                        self.lastSeq = u.seq
-                        UserDefaults.standard.set(Int(u.seq), forKey: "RegionMirror.lastSeq")
-                    }
+                    self.cursor.saw(u.seq)
+                case .ping:
+                    self.liveness.heard(ping: true)
+                    self.sendSealed(.ping)
+                    return
                 default: break
                 }
                 self.main { self.onServer?(msg) }
@@ -175,17 +178,38 @@ public final class MirrorClient {
                 }
             }
             fc.start(queue: self.queue)
+            self.watch(fc)
         }
     }
 
+    private func watch(_ watched: FramedConnection) {
+        watchdog?.cancel()
+        liveness = Liveness()
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + 1, repeating: 1)
+        t.setEventHandler { [weak self] in
+            guard let self, self.fc === watched else { t.cancel(); return }
+            guard self.liveness.isDead() else { return }
+            let text = self.liveness.authenticated ? "Connection lost" : "Could not connect"
+            t.cancel()
+            self.fc = nil
+            watched.onClose = nil
+            watched.cancel()
+            self.main { self.onLink?(.none); self.onConnection?(.failed(text)) }
+        }
+        t.resume()
+        watchdog = t
+    }
+
     private func resumeMessage() -> ClientMessage {
-        .resume(epoch: epoch, lastSeq: lastSeq, version: Wire.version, minVersion: Wire.minVersion)
+        .resume(epoch: cursor.epoch, lastSeq: cursor.lastSeq, version: Wire.version, minVersion: Wire.minVersion)
     }
 
     public func requestResend(regionID: String) { queue.async { self.sendSealed(.resend(regionID: regionID)) } }
 
     public func disconnect() {
         queue.sync {
+            watchdog?.cancel(); watchdog = nil
             let f = fc; fc = nil
             f?.onClose = nil
             f?.cancel()

@@ -15,17 +15,21 @@ public final class MirrorServer {
     private let queue = DispatchQueue(label: "regionmirror.server")
     private var listener: NWListener?
     private var sessions: [ObjectIdentifier: Session] = [:]
-    private var pairing: (code: String, key: SymmetricKey, expires: Date, attempts: Int)?
+    private var pairing: (window: PairingWindow, key: SymmetricKey)?
+    private var pinger: DispatchSourceTimer?
+    private var port: NWEndpoint.Port?
+    private var stopped = false
     private var regions: [RegionInfo] = []
-    private var ring: [Update] = []
+    private var ring = UpdateRing()
     private var seq: UInt64 = 0
-    private let ringLimit = 500
 
     /// Called on the main queue.
     public var onConnectedDevices: (([String]) -> Void)?
     public var onPaired: ((String) -> Void)?
     public var onResendRequest: ((String) -> Void)?
     public var onState: ((String) -> Void)?
+    /// The pairing code stopped working without anyone pairing.
+    public var onPairingEnded: ((String) -> Void)?
     public var onVersionMismatch: ((String, Compatibility) -> Void)?
 
     private static let devicesKey = "RegionMirror.pairedDevices"
@@ -48,16 +52,29 @@ public final class MirrorServer {
 
     /// `port` is only for tests. Normal use leaves it nil and relies on Bonjour.
     public func start(port: NWEndpoint.Port? = nil) throws {
-        let params = NWParameters.tcp
-        params.includePeerToPeer = true
+        self.port = port
+        stopped = false
+        try listen()
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + Liveness.pingInterval, repeating: Liveness.pingInterval)
+        t.setEventHandler { [weak self] in self?.broadcast(.ping) }
+        t.resume()
+        pinger = t
+    }
+
+    private func listen() throws {
+        let params = NWParameters.mirror()
         let l = try port.map { try NWListener(using: params, on: $0) } ?? NWListener(using: params)
         if port == nil { l.service = NWListener.Service(name: macName, type: Wire.serviceType) }
         l.newConnectionHandler = { [weak self] c in self?.accept(c) }
-        l.stateUpdateHandler = { [weak self] st in
+        l.stateUpdateHandler = { [weak self, weak l] st in
             let text: String
             switch st {
             case .ready: text = "Ready"
-            case .failed(let e): text = "Failed: \(e)"
+            case .failed(let e):
+                text = "Failed: \(e)"
+                l?.cancel()
+                self?.restartLater()
             case .waiting(let e): text = "Waiting: \(e)"
             default: return
             }
@@ -67,10 +84,19 @@ public final class MirrorServer {
         listener = l
     }
 
+    private func restartLater() {
+        queue.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self, !self.stopped else { return }
+            do { try self.listen() } catch { self.restartLater() }
+        }
+    }
+
     public var boundPort: NWEndpoint.Port? { listener?.port }
 
     public func stop() {
         queue.sync {
+            stopped = true
+            pinger?.cancel(); pinger = nil
             listener?.cancel(); listener = nil
             sessions.values.forEach { $0.fc.cancel() }
             sessions.removeAll()
@@ -80,11 +106,21 @@ public final class MirrorServer {
     /// Starts a pairing window and returns the 6-digit code.
     public func beginPairing() -> String {
         let code = MirrorCrypto.randomCode()
-        queue.sync { pairing = (code, MirrorCrypto.key(fromCode: code), Date().addingTimeInterval(120), 0) }
+        let window = PairingWindow(code: code)
+        queue.sync { pairing = (window, MirrorCrypto.key(fromCode: code)) }
+        queue.asyncAfter(deadline: .now() + PairingWindow.lifetime) { [weak self] in
+            guard let self, self.pairing?.window.expires == window.expires else { return }
+            self.endPairing(because: "The pairing code expired")
+        }
         return code
     }
 
     public func endPairing() { queue.sync { pairing = nil } }
+
+    private func endPairing(because reason: String) {
+        pairing = nil
+        DispatchQueue.main.async { self.onPairingEnded?(reason) }
+    }
 
     // MARK: publishing
 
@@ -105,7 +141,6 @@ public final class MirrorServer {
             let u = Update(seq: self.seq, regionID: regionID, kind: kind, messageID: messageID,
                            text: text, time: Date().timeIntervalSince1970)
             self.ring.append(u)
-            if self.ring.count > self.ringLimit { self.ring.removeFirst(self.ring.count - self.ringLimit) }
             self.broadcast(.update(u))
         }
     }
@@ -135,6 +170,10 @@ public final class MirrorServer {
             self?.queue.async { self?.sessions[id] = nil; self?.notifyDevices() }
         }
         fc.start(queue: queue)
+        // Drop connections that never say who they are.
+        queue.asyncAfter(deadline: .now() + Liveness.connectTimeout) { [weak s] in
+            if let s, s.key == nil { s.fc.cancel() }
+        }
     }
 
     private func handle(_ data: Data, session s: Session) {
@@ -163,11 +202,14 @@ public final class MirrorServer {
         guard let mode = data.first else { reject(s); return }
         let rest = data.dropFirst()
         if mode == 0 {
-            guard var p = pairing, p.expires > Date(), p.attempts < 5 else { reject(s); return }
-            p.attempts += 1
+            guard var p = pairing, p.window.attempt() else { reject(s); return }
             pairing = p
             guard let plain = try? MirrorCrypto.open(Data(rest), key: p.key),
-                  let hello = try? Coding.dec.decode(PairedDevice.self, from: plain) else { reject(s); return }
+                  let hello = try? Coding.dec.decode(PairedDevice.self, from: plain) else {
+                reject(s)
+                if p.window.isUsedUp { endPairing(because: "Too many wrong codes. Get a new code") }
+                return
+            }
             let session = MirrorCrypto.newSessionKey()
             let raw = session.withUnsafeBytes { Data($0) }
             KeyStore.set(raw, account: "device.\(hello.id)")
@@ -211,7 +253,7 @@ public final class MirrorServer {
         s.live = true
         send(.regions(regions), to: s)
         let from = epoch == self.epoch ? lastSeq : 0
-        for var u in ring where u.seq > from {
+        for var u in ring.since(from) {
             u.replay = true
             send(.update(u), to: s)
         }

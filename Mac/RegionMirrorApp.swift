@@ -76,6 +76,9 @@ struct PairView: View {
                 Text("Valid for two minutes.").font(.caption)
                 Button("Speak again") { Speech.say("Pairing code \(code.map(String.init).joined(separator: " "))") }
                 Button("New code") { state.beginPairing() }
+            } else if let problem = state.pairingProblem {
+                Text(problem).font(.headline)
+                Button("New code") { state.beginPairing() }
             } else {
                 Text("Paired").font(.headline)
                 Button("Pair another phone") { state.beginPairing() }

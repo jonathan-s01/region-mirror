@@ -235,3 +235,79 @@ final class ChangeDetectorRealWorldTests: XCTestCase {
         XCTAssertEqual(d.ingest(["x"]).first?.messageID, 1000)
     }
 }
+
+final class ReliabilityTests: XCTestCase {
+    private func update(_ seq: UInt64, _ kind: Update.Kind, _ msg: Int) -> Update {
+        Update(seq: seq, regionID: "r", kind: kind, messageID: msg, text: "t\(seq)", time: 0)
+    }
+
+    func testRingKeepsOnlyTheLatestPartial() {
+        var ring = UpdateRing(limit: 3)
+        ring.append(update(1, .final, 1))
+        for seq in 2...20 { ring.append(update(UInt64(seq), .partial, 2)) }
+        XCTAssertEqual(ring.since(0).map(\.seq), [1, 20])
+        ring.append(update(21, .final, 2))
+        XCTAssertEqual(ring.since(0).map(\.seq), [1, 21])
+        ring.append(update(22, .final, 3)); ring.append(update(23, .final, 4))
+        XCTAssertEqual(ring.since(21).map(\.seq), [22, 23])
+        XCTAssertEqual(ring.since(0).count, 3)
+    }
+
+    func testPairingExpiresAndRunsOutOfTries() {
+        let t = Date()
+        var w = PairingWindow(code: "1", now: t)
+        XCTAssertFalse(w.attempt(now: t + 121))
+        for _ in 0..<5 { XCTAssertTrue(w.attempt(now: t)) }
+        XCTAssertFalse(w.attempt(now: t))
+        XCTAssertTrue(w.isUsedUp)
+    }
+
+    func testNewEpochRestartsCatchUp() {
+        var c = CatchUpCursor()
+        c.hello(epoch: "a"); c.saw(40); c.saw(39)
+        c.hello(epoch: "a")
+        XCTAssertEqual(c.lastSeq, 40)
+        c.hello(epoch: "b")
+        XCTAssertEqual(c.lastSeq, 0)
+    }
+
+    func testLiveness() {
+        let t = Date()
+        var l = Liveness(now: t)
+        XCTAssertFalse(l.isDead(now: t + 5))
+        XCTAssertTrue(l.isDead(now: t + 13))
+        l.authenticated = true
+        XCTAssertFalse(l.isDead(now: t + 1000))   // an older Mac never pings
+        l.heard(ping: true, now: t + 20)
+        XCTAssertFalse(l.isDead(now: t + 30))
+        XCTAssertTrue(l.isDead(now: t + 40))
+    }
+}
+
+final class ReconnectTests: XCTestCase {
+    func testResumeSendsOnlyWhatWasMissed() throws {
+        let server = MirrorServer(macName: "TestMac")
+        try server.start(port: 47_313)
+        defer { server.stop() }
+        let code = server.beginPairing()
+        let client = MirrorClient(deviceName: "TestPhone")
+        let ep = NWEndpoint.hostPort(host: "127.0.0.1", port: 47_313)
+        let mac = "Reconnect-\(UUID())"
+        defer { client.forget(mac); server.forget(client.deviceID) }
+        var seen: [String] = []
+        var expected: XCTestExpectation?
+        client.onServer = { m in
+            if case .update(let u) = m { seen.append(u.text); expected?.fulfill() }
+        }
+        expected = expectation(description: "first")
+        server.publish(regionID: "r", kind: .final, messageID: 1, text: "one")
+        client.connect(endpoint: ep, name: mac, code: code)
+        wait(for: [expected!], timeout: 5)
+        client.disconnect()
+        server.publish(regionID: "r", kind: .final, messageID: 2, text: "two")
+        expected = expectation(description: "missed")
+        client.connect(endpoint: ep, name: mac, code: nil)
+        wait(for: [expected!], timeout: 5)
+        XCTAssertEqual(seen, ["one", "two"])
+    }
+}
