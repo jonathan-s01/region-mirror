@@ -1,5 +1,6 @@
 import Carbon
 import AppKit
+import MirrorCore
 
 /// Global hotkeys through Carbon, which needs no extra permission.
 final class Hotkeys {
@@ -9,14 +10,16 @@ final class Hotkeys {
     private var next: UInt32 = 1
     private var installed = false
 
+    /// Returns an id to unregister with, or nil if macOS refused the shortcut.
     @discardableResult
-    func register(keyCode: Int, modifiers: Int, _ action: @escaping () -> Void) -> UInt32 {
+    func register(keyCode: Int, modifiers: Int, _ action: @escaping () -> Void) -> UInt32? {
         install()
         let id = next; next += 1
         var ref: EventHotKeyRef?
         let hkID = EventHotKeyID(signature: OSType(0x524D4952), id: id)
         RegisterEventHotKey(UInt32(keyCode), UInt32(modifiers), hkID, GetApplicationEventTarget(), 0, &ref)
-        if let ref { refs[id] = ref }
+        guard let ref else { return nil }
+        refs[id] = ref
         handlers[id] = action
         return id
     }
@@ -24,6 +27,18 @@ final class Hotkeys {
     func unregister(_ id: UInt32) {
         if let r = refs[id] { UnregisterEventHotKey(r) }
         refs[id] = nil; handlers[id] = nil
+    }
+
+    /// True when macOS itself has this shortcut switched on, for example for Spotlight or screenshots.
+    static func usedBySystem(_ key: Hotkey) -> Bool {
+        var list: Unmanaged<CFArray>?
+        guard CopySymbolicHotKeys(&list) == noErr,
+              let all = list?.takeRetainedValue() as? [[String: Any]] else { return false }
+        return all.contains {
+            ($0[kHISymbolicHotKeyEnabled as String] as? Bool) == true &&
+            ($0[kHISymbolicHotKeyCode as String] as? Int) == key.keyCode &&
+            ($0[kHISymbolicHotKeyModifiers as String] as? Int) == key.carbonModifiers
+        }
     }
 
     private func install() {

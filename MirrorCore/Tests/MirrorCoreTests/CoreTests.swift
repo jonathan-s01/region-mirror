@@ -140,3 +140,32 @@ final class RegionStepperTests: XCTestCase {
         XCTAssertNil(RegionStepper.id(in: [], from: nil, step: 1))
     }
 }
+
+final class HotkeyTests: XCTestCase {
+    func testNamesAndDefaults() {
+        let d = HotkeySettings.defaults
+        XCTAssertEqual(d[.markFocus]?.name, "Control-Option-Command-M")
+        XCTAssertEqual(d[.markFocus]?.carbonModifiers, 256 | 2048 | 4096)
+        XCTAssertNil(d[.pauseAll])
+    }
+
+    func testSaveAndLoadKeepsRemovedShortcuts() {
+        var s = HotkeySettings.defaults
+        s[.markPointer] = nil
+        s[.resend] = Hotkey(keyCode: 96)
+        XCTAssertEqual(HotkeySettings(data: s.data), s)
+        XCTAssertEqual(HotkeySettings(data: nil), .defaults)
+        XCTAssertEqual(HotkeySettings(data: Data("junk".utf8)), .defaults)
+    }
+
+    func testProblems() {
+        var s = HotkeySettings.defaults
+        s[.resend] = s[.markFocus]
+        XCTAssertNil(s.problem(for: .markFocus))
+        XCTAssertNotNil(s.problem(for: .resend))
+        s[.pauseAll] = Hotkey(keyCode: 0, shift: true)
+        XCTAssertNotNil(s.problem(for: .pauseAll))
+        XCTAssertTrue(Hotkey(keyCode: 96).isUsable)   // F5
+        XCTAssertFalse(Hotkey(keyCode: 3).isUsable)   // plain F
+    }
+}

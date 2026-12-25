@@ -52,9 +52,58 @@ final class AppState: ObservableObject {
         load()
         restartTimer()
 
-        let mods = 256 | 2048 | 4096   // cmd + option + control
-        Hotkeys.shared.register(keyCode: 46, modifiers: mods) { [weak self] in self?.mark(pointer: false) }
-        Hotkeys.shared.register(keyCode: 35, modifiers: mods) { [weak self] in self?.mark(pointer: true) }
+        applyHotkeys()
+    }
+
+    // MARK: hotkeys
+
+    private static let hotkeyDefaultsKey = "hotkeys"
+    @Published private(set) var hotkeys = HotkeySettings(data: UserDefaults.standard.data(forKey: hotkeyDefaultsKey))
+    /// What is wrong with each shortcut, if anything.
+    @Published private(set) var hotkeyProblems: [HotkeyAction: String] = [:]
+    private var hotkeyIDs: [UInt32] = []
+
+    func setHotkey(_ key: Hotkey?, for action: HotkeyAction) {
+        guard hotkeys[action] != key else { return }
+        hotkeys[action] = key
+        UserDefaults.standard.set(hotkeys.data, forKey: Self.hotkeyDefaultsKey)
+        applyHotkeys()
+        if let p = hotkeyProblems[action] { Speech.say(p) }
+        else if let key { Speech.say("\(action.title): \(key.name)") }
+        else { Speech.say("\(action.title): no shortcut") }
+    }
+
+    private func applyHotkeys() {
+        hotkeyIDs.forEach { Hotkeys.shared.unregister($0) }
+        hotkeyIDs = []
+        hotkeyProblems = [:]
+        for action in HotkeyAction.allCases {
+            guard let key = hotkeys[action] else { continue }
+            if let p = hotkeys.problem(for: action) { hotkeyProblems[action] = p; continue }
+            guard let id = Hotkeys.shared.register(keyCode: key.keyCode, modifiers: key.carbonModifiers, { [weak self] in self?.run(action) }) else {
+                hotkeyProblems[action] = "\(key.name) is taken by another app"
+                continue
+            }
+            hotkeyIDs.append(id)
+            // Registered, but macOS may act on it first.
+            if Hotkeys.usedBySystem(key) { hotkeyProblems[action] = "\(key.name) is also a macOS shortcut and may not reach Region Mirror" }
+        }
+    }
+
+    private func run(_ action: HotkeyAction) {
+        switch action {
+        case .markFocus: mark(pointer: false)
+        case .markPointer: mark(pointer: true)
+        case .pauseAll:
+            guard !regions.isEmpty else { Speech.say("No regions"); return }
+            let pause = !allPaused
+            setAllPaused(pause)
+            if !announceOnMac { Speech.say(pause ? "Paused all" : "Resumed all") }
+        case .resend:
+            guard !regions.isEmpty else { Speech.say("No regions"); return }
+            regions.forEach { $0.resendLatest() }
+            Speech.say("Resent")
+        }
     }
 
     func restartTimer() {
