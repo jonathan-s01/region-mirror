@@ -169,3 +169,69 @@ final class HotkeyTests: XCTestCase {
         XCTAssertFalse(Hotkey(keyCode: 3).isUsable)   // plain F
     }
 }
+
+final class ChangeDetectorRealWorldTests: XCTestCase {
+    private func kinds(_ e: [ChangeDetector.Event]) -> [String] { e.map { "\($0.kind):\($0.text)" } }
+
+    func testNewMessageAboveFooter() {
+        var d = ChangeDetector()
+        _ = d.ingest(["q1", "a1", "Can make mistakes"])
+        let e = d.ingest(["q1", "a1", "q2", "Can make mistakes"])
+        XCTAssertEqual(kinds(e), ["partial:q2"])
+        let grown = d.ingest(["q1", "a1", "q2 more", "Can make mistakes"])
+        XCTAssertEqual(grown.map(\.messageID), e.map(\.messageID))
+    }
+
+    func testTypingIndicatorReplacedByReply() {
+        var d = ChangeDetector()
+        _ = d.ingest(["q1", "a1", "q2", "Typing"])
+        XCTAssertEqual(kinds(d.ingest(["q1", "a1", "q2", "Hel"])), ["partial:Hel"])
+    }
+
+    func testEmptyAndPartialRedrawsAreSilent() {
+        var d = ChangeDetector()
+        _ = d.ingest(["a", "b", "c"])
+        XCTAssertTrue(d.ingest([]).isEmpty)
+        XCTAssertTrue(d.ingest(["a"]).isEmpty)
+        XCTAssertTrue(d.ingest(["a", "b", "c"]).isEmpty)
+    }
+
+    func testRegeneratedReplyIsSent() {
+        var d = ChangeDetector()
+        _ = d.ingest(["q", "w", "old answer"])
+        _ = d.ingest(["q", "w"])
+        XCTAssertEqual(kinds(d.ingest(["q", "w", "new answer"])), ["partial:new answer"])
+    }
+
+    func testOlderHistoryScrolledInIsNotSent() {
+        var d = ChangeDetector()
+        _ = d.ingest(["3", "4"])
+        XCTAssertTrue(d.ingest(["1", "2", "3", "4"]).isEmpty)
+    }
+
+    func testSwitchedChatBetweenFixedHeaderAndFooterIsReset() {
+        var d = ChangeDetector()
+        _ = d.ingest(["H", "1", "2", "3", "4", "5", "F"])
+        XCTAssertEqual(d.ingest(["H", "u", "v", "w", "x", "y", "F"]).map(\.kind), [.reset])
+    }
+
+    func testStatusLineChangeIsAnnounced() {
+        var d = ChangeDetector()
+        _ = d.ingest(["Building"])
+        XCTAssertEqual(kinds(d.ingest(["Done"])), ["partial:Done"])
+    }
+
+    func testStreamingReformatKeepsMessage() {
+        var d = ChangeDetector()
+        _ = d.ingest(["q"])
+        let a = d.ingest(["q", "The answer is **bo"])
+        let b = d.ingest(["q", "The answer is bold now"])
+        XCTAssertEqual(a.map(\.messageID), b.map(\.messageID))
+    }
+
+    func testMessageIDsStartWhereTold() {
+        var d = ChangeDetector(firstMessageID: 1000)
+        _ = d.ingest([])
+        XCTAssertEqual(d.ingest(["x"]).first?.messageID, 1000)
+    }
+}

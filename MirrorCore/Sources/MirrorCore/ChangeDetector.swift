@@ -19,6 +19,9 @@ public enum TextNormalizer {
 }
 
 /// Compares successive snapshots of a region (a list of text blocks) and produces events.
+///
+/// Blocks are matched with a diff, so fixed text around a transcript (a footer, a "typing" line, a header)
+/// does not make new messages look like a rewrite.
 public struct ChangeDetector {
     public struct Event: Equatable {
         public var kind: Update.Kind
@@ -31,17 +34,24 @@ public struct ChangeDetector {
 
     public var stability: TimeInterval
     private var blocks: [String] = []
+    /// The message ID of each block, parallel to `blocks`.
+    private var ids: [Int] = []
     private var hasBaseline = false
-    private var nextMessageID = 0
-    private var lastBlockMessageID: Int?
-    private var open = false
+    private var nextMessageID: Int
+    private var latestID: Int?
+    /// The message that is still growing, if any.
+    private var openID: Int?
     private var lastChange = Date.distantPast
 
-    public init(stability: TimeInterval = 1.5) { self.stability = stability }
+    /// `firstMessageID` must differ between runs of the app, or a phone would overwrite old messages with new ones.
+    public init(stability: TimeInterval = 1.5, firstMessageID: Int = 0) {
+        self.stability = stability
+        nextMessageID = firstMessageID
+    }
 
-    /// The latest block, for "resend last update".
+    /// The latest new or changed block, for "resend last update".
     public var latest: (messageID: Int, text: String)? {
-        guard let id = lastBlockMessageID, let t = blocks.last else { return nil }
+        guard let id = latestID, let t = text(of: id) else { return nil }
         return (id, t)
     }
 
@@ -49,79 +59,119 @@ public struct ChangeDetector {
         let new = TextNormalizer.blocks(raw)
         guard hasBaseline else {
             blocks = new; hasBaseline = true
-            lastBlockMessageID = new.isEmpty ? nil : allocate()
+            ids = new.map { _ in allocate() }
+            latestID = ids.last
             return []
         }
-        if new == blocks { return [] }
-        lastChange = now
-        let old = blocks
-        var events: [Event] = []
+        // An empty read is nearly always a redraw in progress. Keep what we had.
+        if new == blocks || new.isEmpty { return [] }
 
-        guard let m = align(old: old, new: new) else {
-            // Large rewrite, a re-render or a switched chat.
-            blocks = new
-            open = false
-            let id = allocate()
-            lastBlockMessageID = new.isEmpty ? nil : id
-            return [Event(kind: .reset, messageID: id, text: new.joined(separator: "\n"))]
-        }
-
-        if m.grew, let id = lastBlockMessageID {
-            events.append(Event(kind: .partial, messageID: id, text: new[m.k - 1]))
-            open = true
-        }
-        let appended = Array(new[m.k...])
-        if !appended.isEmpty {
-            if open, !m.grew, let id = lastBlockMessageID, let last = old.last {
-                events.append(Event(kind: .final, messageID: id, text: last))
-            } else if open, m.grew, let id = lastBlockMessageID {
-                events.append(Event(kind: .final, messageID: id, text: new[m.k - 1]))
+        var removed = IndexSet(), inserted = IndexSet()
+        for change in new.difference(from: blocks) {
+            switch change {
+            case .remove(let o, _, _): removed.insert(o)
+            case .insert(let o, _, _): inserted.insert(o)
             }
-            open = false
-            for (i, b) in appended.enumerated() {
-                let id = allocate()
-                lastBlockMessageID = id
-                if i == appended.count - 1 {
-                    events.append(Event(kind: .partial, messageID: id, text: b))
-                    open = true
+        }
+        // Text that only disappears is not news, and often comes straight back. Keeping the fuller
+        // snapshot means it is not announced again when it does.
+        if inserted.isEmpty { return [] }
+
+        // Walk both lists together, pairing removed and inserted blocks in the same gap when one grew from the other.
+        var newIDs: [Int] = []
+        var grown: [Int] = []       // indices into new
+        var added: [Int] = []       // indices into new
+        var kept = 0
+        var i = 0, j = 0
+        var anchored = false        // an unchanged or grown block has been seen
+        var head: [Int] = []        // additions before the first such block
+        while j < new.count {
+            var gapOld: [Int] = [], gapNew: [Int] = []
+            while i < blocks.count && removed.contains(i) { gapOld.append(i); i += 1 }
+            while j < new.count && inserted.contains(j) { gapNew.append(j); j += 1 }
+            for n in gapNew {
+                if let at = gapOld.firstIndex(where: { isGrowth(from: blocks[$0], to: new[n], wasOpen: ids[$0] == openID) }) {
+                    newIDs.append(ids[gapOld[at]])
+                    gapOld.removeFirst(at + 1)
+                    grown.append(n)
+                    anchored = true
                 } else {
-                    events.append(Event(kind: .final, messageID: id, text: b))
+                    newIDs.append(allocate())
+                    if anchored { added.append(n) } else { head.append(n) }
                 }
             }
+            if j < new.count, i < blocks.count {
+                newIDs.append(ids[i])
+                i += 1; j += 1; kept += 1
+                anchored = true
+            }
         }
-        blocks = new
+
+        let matched = kept + grown.count
+        let old = (blocks: blocks, ids: ids)
+        blocks = new; ids = newIDs
+        lastChange = now
+
+        if matched == 0 {
+            // A status line or other tiny region that simply changed is new text; anything bigger was rewritten.
+            if old.blocks.count <= 2 && new.count <= 2 {
+                added = head
+            } else {
+                openID = nil
+                let id = allocate()
+                latestID = ids.last
+                return [Event(kind: .reset, messageID: id, text: new.joined(separator: "\n"))]
+            }
+        } else if matched * 2 < min(old.blocks.count, new.count) {
+            // Only a little survives, such as a header and footer around a switched chat.
+            openID = nil
+            let id = allocate()
+            latestID = ids.last
+            return [Event(kind: .reset, messageID: id, text: new.joined(separator: "\n"))]
+        }
+        // Additions above the first surviving block are older history scrolled into view, so they are not sent.
+
+        let changed = (grown + added).sorted()
+        guard let lastIndex = changed.last else { return [] }
+        var events: [Event] = []
+        if let o = openID, !changed.contains(where: { newIDs[$0] == o }) {
+            let finalText = text(of: o) ?? old.ids.firstIndex(of: o).map { old.blocks[$0] }
+            if let finalText { events.append(Event(kind: .final, messageID: o, text: finalText)) }
+        }
+        for n in changed {
+            events.append(Event(kind: n == lastIndex ? .partial : .final, messageID: newIDs[n], text: new[n]))
+        }
+        openID = newIDs[lastIndex]
+        latestID = openID
         return events
     }
 
     /// Call periodically. Finalises the open message once it has been stable long enough.
     public mutating func tick(now: Date = Date()) -> [Event] {
-        guard open, now.timeIntervalSince(lastChange) >= stability,
-              let id = lastBlockMessageID, let t = blocks.last else { return [] }
-        open = false
+        guard let id = openID, now.timeIntervalSince(lastChange) >= stability, let t = text(of: id) else { return [] }
+        openID = nil
         return [Event(kind: .final, messageID: id, text: t)]
     }
 
+    /// Forgets the snapshot, so the next read becomes the new baseline. Message IDs keep counting.
     public mutating func reset() {
-        blocks = []; hasBaseline = false; open = false; lastBlockMessageID = nil
+        blocks = []; ids = []; hasBaseline = false; openID = nil; latestID = nil
     }
+
+    public var isEmpty: Bool { blocks.isEmpty }
 
     // MARK: private
 
+    private func text(of id: Int) -> String? { ids.lastIndex(of: id).map { blocks[$0] } }
+
     private mutating func allocate() -> Int { defer { nextMessageID += 1 }; return nextMessageID }
 
-    /// Finds how many blocks of `old` (its tail) line up with the head of `new`.
-    private func align(old: [String], new: [String]) -> (k: Int, grew: Bool)? {
-        if old.isEmpty { return (0, false) }
-        let maxK = min(old.count, new.count)
-        if maxK == 0 { return nil }
-        for k in stride(from: maxK, through: 1, by: -1) {
-            let minK = old.count >= 3 ? 2 : 1
-            if k < minK { break }
-            let tail = Array(old.suffix(k))
-            if tail == Array(new.prefix(k)) { return (k, false) }
-            if Array(tail.dropLast()) == Array(new.prefix(k - 1)),
-               new[k - 1].hasPrefix(tail.last!), new[k - 1] != tail.last! { return (k, true) }
-        }
-        return nil
+    private func isGrowth(from old: String, to new: String, wasOpen: Bool) -> Bool {
+        if new.count > old.count && new.hasPrefix(old) { return true }
+        // A streaming reply can be reformatted as it arrives (markdown markers vanishing, for example).
+        guard wasOpen, new.count >= old.count else { return false }
+        let common = zip(old, new).prefix { $0 == $1 }.count
+        // Only the last few characters of the old text may differ.
+        return common >= 8 && old.count - common <= max(8, old.count / 5)
     }
 }
