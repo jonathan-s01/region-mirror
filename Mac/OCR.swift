@@ -13,12 +13,14 @@ enum OCR {
             let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
             let candidates = content.windows.filter { $0.owningApplication?.processID == pid && $0.windowLayer == 0 }
             guard let win = candidates.min(by: { dist($0.frame, windowFrame) < dist($1.frame, windowFrame) }) else { return nil }
-            let scale = NSScreen.screens.first(where: { $0.frame.intersects(win.frame) })?.backingScaleFactor ?? 2
+            let filter = SCContentFilter(desktopIndependentWindow: win)
+            // The filter knows the display's scale. NSScreen uses flipped coordinates, which picks the wrong screen.
+            let scale = CGFloat(filter.pointPixelScale)
             let cfg = SCStreamConfiguration()
             cfg.width = Int(win.frame.width * scale)
             cfg.height = Int(win.frame.height * scale)
             cfg.showsCursor = false
-            let img = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: win),
+            let img = try await SCScreenshotManager.captureImage(contentFilter: filter,
                                                                  configuration: cfg)
             let local = CGRect(x: (rect.minX - win.frame.minX) * scale, y: (rect.minY - win.frame.minY) * scale,
                                width: rect.width * scale, height: rect.height * scale)

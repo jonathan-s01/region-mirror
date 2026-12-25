@@ -1,9 +1,24 @@
 import Foundation
 
-/// Wire protocol, version 1. JSON messages, each sealed with AES-GCM and length-prefixed.
+/// Wire protocol, version 2 (see docs/protocol.md). JSON messages, each sealed with AES-GCM and length-prefixed.
 public enum Wire {
-    public static let version = 1
+    public static let version = 2
+    /// The oldest peer version this build can talk to.
+    public static let minVersion = 1
     public static let serviceType = "_regionmirror._tcp"
+}
+
+/// Whether two builds can talk. A peer that sends no version predates versioning and speaks version 1.
+public enum Compatibility: Equatable {
+    case ok, peerTooOld, peerTooNew
+
+    public static func check(peerVersion: Int?, peerMinVersion: Int?,
+                             version: Int = Wire.version, minVersion: Int = Wire.minVersion) -> Compatibility {
+        let theirs = peerVersion ?? 1
+        if theirs < minVersion { return .peerTooOld }
+        if version < (peerMinVersion ?? 1) { return .peerTooNew }
+        return .ok
+    }
 }
 
 public enum RegionStatus: String, Codable, Sendable {
@@ -49,7 +64,7 @@ public struct Update: Codable, Equatable, Sendable, Identifiable {
 
 /// Mac to phone.
 public enum ServerMessage: Codable, Sendable {
-    case hello(epoch: String, seq: UInt64, macName: String)
+    case hello(epoch: String, seq: UInt64, macName: String, version: Int?, minVersion: Int?)
     case regions([RegionInfo])
     case update(Update)
     case status(regionID: String, status: RegionStatus)
@@ -58,9 +73,18 @@ public enum ServerMessage: Codable, Sendable {
 
 /// Phone to Mac.
 public enum ClientMessage: Codable, Sendable {
-    case resume(epoch: String, lastSeq: UInt64)
+    case resume(epoch: String, lastSeq: UInt64, version: Int?, minVersion: Int?)
     case resend(regionID: String)
     case ping
+}
+
+public enum RegionStepper {
+    /// The region `step` places after `current`, wrapping round. With no current region, the first or last.
+    public static func id(in ids: [String], from current: String?, step: Int) -> String? {
+        guard !ids.isEmpty else { return nil }
+        guard let current, let i = ids.firstIndex(of: current) else { return step < 0 ? ids.last : ids.first }
+        return ids[((i + step) % ids.count + ids.count) % ids.count]
+    }
 }
 
 public enum Delta {

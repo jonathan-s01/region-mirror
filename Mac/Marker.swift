@@ -26,7 +26,7 @@ final class Marker {
             Hotkeys.shared.register(keyCode: 125, modifiers: 0) { [weak self] in self?.down() },
             Hotkeys.shared.register(keyCode: 36, modifiers: 0) { [weak self] in self?.confirm() },
             Hotkeys.shared.register(keyCode: 53, modifiers: 0) { [weak self] in self?.cancel() },
-        ]
+        ].compactMap { $0 }
     }
 
     private func announce() {

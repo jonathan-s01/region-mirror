@@ -41,6 +41,11 @@ final class Model: ObservableObject {
     private var lastStatus: [String: RegionStatus] = [:]
     private var reconnect: DispatchWorkItem?
     private var target: DiscoveredMac?
+    /// Set on a protocol version mismatch, which stops automatic reconnecting until the person retries.
+    private var incompatible: String?
+    /// Set by Disconnect, so the next Bonjour change does not connect again.
+    private var disconnected = false
+    private var pairingInProgress = false
 
     init() {
         if let d = UserDefaults.standard.data(forKey: "regionSettings"),
@@ -68,31 +73,59 @@ final class Model: ObservableObject {
         macs = list
         guard case .connected = state else {
             if case .connecting = state { return }
+            if incompatible != nil || disconnected { return }
+            if case .needsPairing = state { return }
             if let m = list.first(where: { client.isPaired(with: $0.name) }) { connect(m) }
             return
         }
     }
 
     func connect(_ m: DiscoveredMac) {
+        incompatible = nil
+        disconnected = false
+        pairingInProgress = false
         target = m
         client.resume(m)
     }
 
     func pair(_ m: DiscoveredMac, code: String) {
+        incompatible = nil
+        disconnected = false
+        pairingInProgress = true
         target = m
         client.pair(with: m, code: code)
     }
 
-    func disconnect() { target = nil; client.disconnect(); state = .idle }
+    func disconnect() {
+        target = nil; disconnected = true
+        reconnect?.cancel()
+        client.disconnect(); state = .idle; link = .none
+    }
+
+    /// Called when the app comes back to the front.
+    func becameActive() {
+        client.restartBrowsing()
+    }
 
     private func connectionChanged(_ s: MirrorClient.ConnectionState) {
         let was = state
         state = s
         UIApplication.shared.isIdleTimerDisabled = keepAwake && { if case .connected = s { return true }; return false }()
         switch s {
-        case .connected(let n): if was != s { say("Connected to \(n)") }
+        case .connected(let n):
+            pairingInProgress = false
+            if was != s { say("Connected to \(n)") }
+        case .needsPairing(let n):
+            say("\(n) needs pairing again")
+        case .incompatible(let m):
+            target = nil
+            reconnect?.cancel()
+            incompatible = m
+            say(m)
         case .failed, .idle:
             if case .connected = was { say("Connection lost") }
+            // The pairing sheet has closed by now, so say why it failed.
+            if pairingInProgress, case .failed(let m) = s { pairingInProgress = false; say(m) }
             scheduleReconnect()
         default: break
         }
@@ -162,6 +195,17 @@ final class Model: ObservableObject {
     }
 
     // MARK: reading
+
+    /// Shows the next (or previous) region and says which it is.
+    func stepRegion(_ step: Int) {
+        guard let id = RegionStepper.id(in: regions.map(\.id), from: selected, step: step),
+              let r = regions.first(where: { $0.id == id }) else { return }
+        selected = id
+        var s = "\(r.name), \(r.status.spoken)"
+        if unread(id) > 0 { s += ", \(unread(id)) unread" }
+        // Let the new screen settle, or its focus change cuts the announcement off.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.say(s) }
+    }
 
     func unread(_ id: String) -> Int { feeds[id]?.filter { !$0.read }.count ?? 0 }
 

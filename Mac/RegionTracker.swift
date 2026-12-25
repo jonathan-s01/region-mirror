@@ -32,7 +32,8 @@ final class RegionTracker: ObservableObject, Identifiable {
     private var element: AXUIElement?
     private var window: AXUIElement?
     private var observer: AXObserver?
-    private var detector = ChangeDetector()
+    // Numbered from the time, so IDs from an earlier run of the app are never reused.
+    private var detector = ChangeDetector(firstMessageID: Int(Date().timeIntervalSince1970 * 1000))
     private var emptyPolls = 0
     private var usingOCR = false
     private var ocrBusy = false
@@ -58,7 +59,7 @@ final class RegionTracker: ObservableObject, Identifiable {
         let pid = AX.pid(element)
         AX.enableTree(pid: pid)
         descriptor.frame = AX.frame(element) ?? descriptor.frame
-        detector.reset()
+        // The snapshot is kept, so text that arrived while the region was lost is still sent.
         installObserver(pid: pid, element: element)
         usingOCR = false
         setStatus(paused ? .paused : .tracking)
@@ -84,10 +85,14 @@ final class RegionTracker: ObservableObject, Identifiable {
         let ordered = wins.sorted { a, b in
             (AX.string(a, kAXTitleAttribute) == descriptor.windowTitle ? 0 : 1) < (AX.string(b, kAXTitleAttribute) == descriptor.windowTitle ? 0 : 1)
         }
-        for w in ordered {
-            if let el = AX.resolve(descriptor.path, in: w), !AX.blocks(el).isEmpty {
-                attach(element: el, window: w); return
-            }
+        let found = ordered.compactMap { w -> (element: AXUIElement, window: AXUIElement)? in
+            guard let el = AX.resolve(descriptor.path, in: w), !AX.blocks(el).isEmpty else { return nil }
+            return (el, w)
+        }
+        // The window with the saved title, or else the only window that fits. Titles change, but
+        // guessing between several windows could read the wrong one aloud.
+        if let f = found.first, found.count == 1 || AX.string(f.window, kAXTitleAttribute) == descriptor.windowTitle {
+            attach(element: f.element, window: f.window); return
         }
         // Not found: say so rather than track the wrong thing.
         setStatus(.lost)
@@ -128,15 +133,25 @@ final class RegionTracker: ObservableObject, Identifiable {
             detach(); setStatus(.lost); return
         }
         let wantOCR = mode == .ocr || (mode == .auto && emptyPolls >= 8 && OCR.hasAccess() && UserDefaults.standard.object(forKey: "ocrEnabled") as? Bool ?? true)
-        if wantOCR { pollOCR(el); return }
-        usingOCR = false
         let blocks = AX.blocks(el)
+        // In automatic mode, go back to Accessibility as soon as it has text again.
+        if wantOCR && (mode == .ocr || blocks.isEmpty) { pollOCR(el); return }
+        if usingOCR {
+            usingOCR = false
+            // The two methods split text differently, so start from a new snapshot, unless there was none.
+            if !detector.isEmpty { detector.reset() }
+        }
         emptyPolls = blocks.isEmpty ? emptyPolls + 1 : 0
         if status != .tracking { setStatus(.tracking) }
         feed(blocks)
     }
 
+    private func finishStable() {
+        for e in detector.tick() { onEvent?(self, e) }
+    }
+
     private func pollOCR(_ el: AXUIElement) {
+        finishStable()
         guard !ocrBusy, Date().timeIntervalSince(lastOCR) > 1.0 else { return }
         guard OCR.hasAccess() else {
             if mode == .ocr { setStatus(.lost) }
@@ -150,8 +165,13 @@ final class RegionTracker: ObservableObject, Identifiable {
             await MainActor.run {
                 guard let self else { return }
                 self.ocrBusy = false
-                guard let lines else { return }
-                if !self.usingOCR { self.usingOCR = true; self.setStatus(.ocr) }
+                // Paused, removed, lost or switched while the capture was running.
+                guard let lines, !self.paused, self.mode != .ax, self.element != nil else { return }
+                if !self.usingOCR {
+                    self.usingOCR = true
+                    if !self.detector.isEmpty { self.detector.reset() }
+                }
+                self.setStatus(.ocr)
                 self.feed(lines)
             }
         }

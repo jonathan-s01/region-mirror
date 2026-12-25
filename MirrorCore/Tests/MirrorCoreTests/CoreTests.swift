@@ -115,3 +115,199 @@ final class LoopbackTests: XCTestCase {
         wait(for: [failed], timeout: 5)
     }
 }
+
+final class VersionTests: XCTestCase {
+    func testMessagesFromOlderPeerStillDecode() throws {
+        let hello = Data(#"{"hello":{"epoch":"e","seq":3,"macName":"M"}}"#.utf8)
+        guard case .hello(_, 3, "M", nil, nil) = try JSONDecoder().decode(ServerMessage.self, from: hello) else { return XCTFail() }
+        let resume = Data(#"{"resume":{"epoch":"e","lastSeq":3}}"#.utf8)
+        guard case .resume("e", 3, nil, nil) = try JSONDecoder().decode(ClientMessage.self, from: resume) else { return XCTFail() }
+    }
+
+    func testCompatibility() {
+        XCTAssertEqual(Compatibility.check(peerVersion: nil, peerMinVersion: nil), .ok)
+        XCTAssertEqual(Compatibility.check(peerVersion: 3, peerMinVersion: 1), .ok)
+        XCTAssertEqual(Compatibility.check(peerVersion: 3, peerMinVersion: 3), .peerTooNew)
+        XCTAssertEqual(Compatibility.check(peerVersion: nil, peerMinVersion: nil, version: 3, minVersion: 2), .peerTooOld)
+    }
+}
+
+final class RegionStepperTests: XCTestCase {
+    func testWrapsBothWays() {
+        XCTAssertEqual(RegionStepper.id(in: ["a", "b", "c"], from: "c", step: 1), "a")
+        XCTAssertEqual(RegionStepper.id(in: ["a", "b", "c"], from: "a", step: -1), "c")
+        XCTAssertEqual(RegionStepper.id(in: ["a", "b"], from: "gone", step: 1), "a")
+        XCTAssertNil(RegionStepper.id(in: [], from: nil, step: 1))
+    }
+}
+
+final class HotkeyTests: XCTestCase {
+    func testNamesAndDefaults() {
+        let d = HotkeySettings.defaults
+        XCTAssertEqual(d[.markFocus]?.name, "Control-Option-Command-M")
+        XCTAssertEqual(d[.markFocus]?.carbonModifiers, 256 | 2048 | 4096)
+        XCTAssertNil(d[.pauseAll])
+    }
+
+    func testSaveAndLoadKeepsRemovedShortcuts() {
+        var s = HotkeySettings.defaults
+        s[.markPointer] = nil
+        s[.resend] = Hotkey(keyCode: 96)
+        XCTAssertEqual(HotkeySettings(data: s.data), s)
+        XCTAssertEqual(HotkeySettings(data: nil), .defaults)
+        XCTAssertEqual(HotkeySettings(data: Data("junk".utf8)), .defaults)
+    }
+
+    func testProblems() {
+        var s = HotkeySettings.defaults
+        s[.resend] = s[.markFocus]
+        XCTAssertNil(s.problem(for: .markFocus))
+        XCTAssertNotNil(s.problem(for: .resend))
+        s[.pauseAll] = Hotkey(keyCode: 0, shift: true)
+        XCTAssertNotNil(s.problem(for: .pauseAll))
+        XCTAssertTrue(Hotkey(keyCode: 96).isUsable)   // F5
+        XCTAssertFalse(Hotkey(keyCode: 3).isUsable)   // plain F
+    }
+}
+
+final class ChangeDetectorRealWorldTests: XCTestCase {
+    private func kinds(_ e: [ChangeDetector.Event]) -> [String] { e.map { "\($0.kind):\($0.text)" } }
+
+    func testNewMessageAboveFooter() {
+        var d = ChangeDetector()
+        _ = d.ingest(["q1", "a1", "Can make mistakes"])
+        let e = d.ingest(["q1", "a1", "q2", "Can make mistakes"])
+        XCTAssertEqual(kinds(e), ["partial:q2"])
+        let grown = d.ingest(["q1", "a1", "q2 more", "Can make mistakes"])
+        XCTAssertEqual(grown.map(\.messageID), e.map(\.messageID))
+    }
+
+    func testTypingIndicatorReplacedByReply() {
+        var d = ChangeDetector()
+        _ = d.ingest(["q1", "a1", "q2", "Typing"])
+        XCTAssertEqual(kinds(d.ingest(["q1", "a1", "q2", "Hel"])), ["partial:Hel"])
+    }
+
+    func testEmptyAndPartialRedrawsAreSilent() {
+        var d = ChangeDetector()
+        _ = d.ingest(["a", "b", "c"])
+        XCTAssertTrue(d.ingest([]).isEmpty)
+        XCTAssertTrue(d.ingest(["a"]).isEmpty)
+        XCTAssertTrue(d.ingest(["a", "b", "c"]).isEmpty)
+    }
+
+    func testRegeneratedReplyIsSent() {
+        var d = ChangeDetector()
+        _ = d.ingest(["q", "w", "old answer"])
+        _ = d.ingest(["q", "w"])
+        XCTAssertEqual(kinds(d.ingest(["q", "w", "new answer"])), ["partial:new answer"])
+    }
+
+    func testOlderHistoryScrolledInIsNotSent() {
+        var d = ChangeDetector()
+        _ = d.ingest(["3", "4"])
+        XCTAssertTrue(d.ingest(["1", "2", "3", "4"]).isEmpty)
+    }
+
+    func testSwitchedChatBetweenFixedHeaderAndFooterIsReset() {
+        var d = ChangeDetector()
+        _ = d.ingest(["H", "1", "2", "3", "4", "5", "F"])
+        XCTAssertEqual(d.ingest(["H", "u", "v", "w", "x", "y", "F"]).map(\.kind), [.reset])
+    }
+
+    func testStatusLineChangeIsAnnounced() {
+        var d = ChangeDetector()
+        _ = d.ingest(["Building"])
+        XCTAssertEqual(kinds(d.ingest(["Done"])), ["partial:Done"])
+    }
+
+    func testStreamingReformatKeepsMessage() {
+        var d = ChangeDetector()
+        _ = d.ingest(["q"])
+        let a = d.ingest(["q", "The answer is **bo"])
+        let b = d.ingest(["q", "The answer is bold now"])
+        XCTAssertEqual(a.map(\.messageID), b.map(\.messageID))
+    }
+
+    func testMessageIDsStartWhereTold() {
+        var d = ChangeDetector(firstMessageID: 1000)
+        _ = d.ingest([])
+        XCTAssertEqual(d.ingest(["x"]).first?.messageID, 1000)
+    }
+}
+
+final class ReliabilityTests: XCTestCase {
+    private func update(_ seq: UInt64, _ kind: Update.Kind, _ msg: Int) -> Update {
+        Update(seq: seq, regionID: "r", kind: kind, messageID: msg, text: "t\(seq)", time: 0)
+    }
+
+    func testRingKeepsOnlyTheLatestPartial() {
+        var ring = UpdateRing(limit: 3)
+        ring.append(update(1, .final, 1))
+        for seq in 2...20 { ring.append(update(UInt64(seq), .partial, 2)) }
+        XCTAssertEqual(ring.since(0).map(\.seq), [1, 20])
+        ring.append(update(21, .final, 2))
+        XCTAssertEqual(ring.since(0).map(\.seq), [1, 21])
+        ring.append(update(22, .final, 3)); ring.append(update(23, .final, 4))
+        XCTAssertEqual(ring.since(21).map(\.seq), [22, 23])
+        XCTAssertEqual(ring.since(0).count, 3)
+    }
+
+    func testPairingExpiresAndRunsOutOfTries() {
+        let t = Date()
+        var w = PairingWindow(code: "1", now: t)
+        XCTAssertFalse(w.attempt(now: t + 121))
+        for _ in 0..<5 { XCTAssertTrue(w.attempt(now: t)) }
+        XCTAssertFalse(w.attempt(now: t))
+        XCTAssertTrue(w.isUsedUp)
+    }
+
+    func testNewEpochRestartsCatchUp() {
+        var c = CatchUpCursor()
+        c.hello(epoch: "a"); c.saw(40); c.saw(39)
+        c.hello(epoch: "a")
+        XCTAssertEqual(c.lastSeq, 40)
+        c.hello(epoch: "b")
+        XCTAssertEqual(c.lastSeq, 0)
+    }
+
+    func testLiveness() {
+        let t = Date()
+        var l = Liveness(now: t)
+        XCTAssertFalse(l.isDead(now: t + 5))
+        XCTAssertTrue(l.isDead(now: t + 13))
+        l.authenticated = true
+        XCTAssertFalse(l.isDead(now: t + 1000))   // an older Mac never pings
+        l.heard(ping: true, now: t + 20)
+        XCTAssertFalse(l.isDead(now: t + 30))
+        XCTAssertTrue(l.isDead(now: t + 40))
+    }
+}
+
+final class ReconnectTests: XCTestCase {
+    func testResumeSendsOnlyWhatWasMissed() throws {
+        let server = MirrorServer(macName: "TestMac")
+        try server.start(port: 47_313)
+        defer { server.stop() }
+        let code = server.beginPairing()
+        let client = MirrorClient(deviceName: "TestPhone")
+        let ep = NWEndpoint.hostPort(host: "127.0.0.1", port: 47_313)
+        let mac = "Reconnect-\(UUID())"
+        defer { client.forget(mac); server.forget(client.deviceID) }
+        var seen: [String] = []
+        var expected: XCTestExpectation?
+        client.onServer = { m in
+            if case .update(let u) = m { seen.append(u.text); expected?.fulfill() }
+        }
+        expected = expectation(description: "first")
+        server.publish(regionID: "r", kind: .final, messageID: 1, text: "one")
+        client.connect(endpoint: ep, name: mac, code: code)
+        wait(for: [expected!], timeout: 5)
+        client.disconnect()
+        server.publish(regionID: "r", kind: .final, messageID: 2, text: "two")
+        expected = expectation(description: "missed")
+        client.connect(endpoint: ep, name: mac, code: nil)
+        wait(for: [expected!], timeout: 5)
+        XCTAssertEqual(seen, ["one", "two"])
+    }
+}

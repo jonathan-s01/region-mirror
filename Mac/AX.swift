@@ -140,8 +140,11 @@ enum AX {
                 if let id = s.identifier, let m = same.first(where: { string($0, "AXIdentifier") == id }) { cur = m; continue }
                 return nil
             }
-            if let id = s.identifier, string(same[s.index], "AXIdentifier") != id,
-               let m = same.first(where: { string($0, "AXIdentifier") == id }) { cur = m; continue }
+            if let id = s.identifier, string(same[s.index], "AXIdentifier") != id {
+                // A different element now sits at this position. Better lost than wrong.
+                guard let m = same.first(where: { string($0, "AXIdentifier") == id }) else { return nil }
+                cur = m; continue
+            }
             cur = same[s.index]
         }
         return cur
