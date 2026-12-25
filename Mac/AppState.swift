@@ -40,6 +40,11 @@ final class AppState: ObservableObject {
             self?.pairingCode = nil
             Speech.say("Paired with \(name)")
         }
+        server.onVersionMismatch = { name, compat in
+            Speech.say(compat == .peerTooNew
+                ? "\(name) runs a newer version. Update Region Mirror on this Mac."
+                : "\(name) runs an older version. Update Region Mirror on that device.")
+        }
         server.onState = { [weak self] s in self?.serverState = s }
         server.onResendRequest = { [weak self] id in self?.regions.first { $0.id == id }?.resendLatest() }
         do { try server.start() } catch { serverState = "Failed: \(error.localizedDescription)" }

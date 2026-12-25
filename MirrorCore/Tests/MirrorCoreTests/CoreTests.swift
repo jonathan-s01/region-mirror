@@ -115,3 +115,19 @@ final class LoopbackTests: XCTestCase {
         wait(for: [failed], timeout: 5)
     }
 }
+
+final class VersionTests: XCTestCase {
+    func testMessagesFromOlderPeerStillDecode() throws {
+        let hello = Data(#"{"hello":{"epoch":"e","seq":3,"macName":"M"}}"#.utf8)
+        guard case .hello(_, 3, "M", nil, nil) = try JSONDecoder().decode(ServerMessage.self, from: hello) else { return XCTFail() }
+        let resume = Data(#"{"resume":{"epoch":"e","lastSeq":3}}"#.utf8)
+        guard case .resume("e", 3, nil, nil) = try JSONDecoder().decode(ClientMessage.self, from: resume) else { return XCTFail() }
+    }
+
+    func testCompatibility() {
+        XCTAssertEqual(Compatibility.check(peerVersion: nil, peerMinVersion: nil), .ok)
+        XCTAssertEqual(Compatibility.check(peerVersion: 3, peerMinVersion: 1), .ok)
+        XCTAssertEqual(Compatibility.check(peerVersion: 3, peerMinVersion: 3), .peerTooNew)
+        XCTAssertEqual(Compatibility.check(peerVersion: nil, peerMinVersion: nil, version: 3, minVersion: 2), .peerTooOld)
+    }
+}

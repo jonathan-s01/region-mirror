@@ -50,6 +50,7 @@ struct RootView: View {
         case .connected(let n): return "Connected to \(n), \(model.link.rawValue)"
         case .failed(let m): return m
         case .needsPairing(let n): return "\(n) needs pairing"
+        case .incompatible(let m): return m
         }
     }
     var statusIcon: String {
@@ -173,7 +174,10 @@ struct ConnectView: View {
                         Button("Pair") { model.pair(p, code: code); dismiss() }.disabled(code.count != 6)
                     }
                 }
-                Section { if case .failed(let m) = model.state { Text(m).foregroundStyle(.red) } }
+                Section {
+                    if case .failed(let m) = model.state { Text(m).foregroundStyle(.red) }
+                    if case .incompatible(let m) = model.state { Text(m).foregroundStyle(.red) }
+                }
                 Section { Button("Disconnect") { model.disconnect() } }
             }
             .navigationTitle("Connect")

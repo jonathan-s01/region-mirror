@@ -41,6 +41,8 @@ final class Model: ObservableObject {
     private var lastStatus: [String: RegionStatus] = [:]
     private var reconnect: DispatchWorkItem?
     private var target: DiscoveredMac?
+    /// Set on a protocol version mismatch, which stops automatic reconnecting until the person retries.
+    private var incompatible: String?
 
     init() {
         if let d = UserDefaults.standard.data(forKey: "regionSettings"),
@@ -68,17 +70,20 @@ final class Model: ObservableObject {
         macs = list
         guard case .connected = state else {
             if case .connecting = state { return }
+            if incompatible != nil { return }
             if let m = list.first(where: { client.isPaired(with: $0.name) }) { connect(m) }
             return
         }
     }
 
     func connect(_ m: DiscoveredMac) {
+        incompatible = nil
         target = m
         client.resume(m)
     }
 
     func pair(_ m: DiscoveredMac, code: String) {
+        incompatible = nil
         target = m
         client.pair(with: m, code: code)
     }
@@ -91,6 +96,11 @@ final class Model: ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = keepAwake && { if case .connected = s { return true }; return false }()
         switch s {
         case .connected(let n): if was != s { say("Connected to \(n)") }
+        case .incompatible(let m):
+            target = nil
+            reconnect?.cancel()
+            incompatible = m
+            say(m)
         case .failed, .idle:
             if case .connected = was { say("Connection lost") }
             scheduleReconnect()

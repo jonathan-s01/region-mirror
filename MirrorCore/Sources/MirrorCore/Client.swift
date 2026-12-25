@@ -40,6 +40,8 @@ public final class MirrorClient {
 
     public enum ConnectionState: Equatable {
         case idle, connecting(String), connected(String), failed(String), needsPairing(String)
+        /// The two apps speak incompatible protocol versions. Do not retry.
+        case incompatible(String)
     }
 
     public init(deviceName: String) {
@@ -106,7 +108,7 @@ public final class MirrorClient {
                         fc.send(Data([0]) + (try MirrorCrypto.seal(hello, key: codeKey)))
                     } else if let raw = KeyStore.get(account: "mac.\(name)") {
                         let k = SymmetricKey(data: raw)
-                        let msg = try Coding.enc.encode(ClientMessage.resume(epoch: self.epoch, lastSeq: self.lastSeq))
+                        let msg = try Coding.enc.encode(self.resumeMessage())
                         fc.send(Data([1]) + Data(self.deviceID.utf8) + (try MirrorCrypto.seal(msg, key: k)))
                         self.key = k
                     } else {
@@ -126,7 +128,7 @@ public final class MirrorClient {
                         KeyStore.set(raw, account: "mac.\(name)")
                         let k = SymmetricKey(data: raw)
                         self.key = k
-                        self.sendSealed(.resume(epoch: self.epoch, lastSeq: self.lastSeq))
+                        self.sendSealed(self.resumeMessage())
                     case 0x01: break
                     default:
                         self.main { self.onConnection?(codeKey == nil ? .needsPairing(name) : .failed("Wrong or expired code")) }
@@ -141,7 +143,18 @@ public final class MirrorClient {
                 guard let key = self.key, let plain = try? MirrorCrypto.open(data, key: key),
                       let msg = try? Coding.dec.decode(ServerMessage.self, from: plain) else { return }
                 switch msg {
-                case .hello(let ep, _, _):
+                case .hello(let ep, _, _, let v, let m):
+                    let compat = Compatibility.check(peerVersion: v, peerMinVersion: m)
+                    guard compat == .ok else {
+                        let text = compat == .peerTooNew
+                            ? "\(name) runs a newer version. Update Region Mirror on this device."
+                            : "\(name) runs an older version. Update Region Mirror on the Mac."
+                        self.fc = nil
+                        fc.onClose = nil
+                        fc.cancel()
+                        self.main { self.onLink?(.none); self.onConnection?(.incompatible(text)) }
+                        return
+                    }
                     self.epoch = ep
                     UserDefaults.standard.set(ep, forKey: "RegionMirror.epoch")
                 case .update(let u):
@@ -163,6 +176,10 @@ public final class MirrorClient {
             }
             fc.start(queue: self.queue)
         }
+    }
+
+    private func resumeMessage() -> ClientMessage {
+        .resume(epoch: epoch, lastSeq: lastSeq, version: Wire.version, minVersion: Wire.minVersion)
     }
 
     public func requestResend(regionID: String) { queue.async { self.sendSealed(.resend(regionID: regionID)) } }

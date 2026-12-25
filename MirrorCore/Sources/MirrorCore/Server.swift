@@ -26,6 +26,7 @@ public final class MirrorServer {
     public var onPaired: ((String) -> Void)?
     public var onResendRequest: ((String) -> Void)?
     public var onState: ((String) -> Void)?
+    public var onVersionMismatch: ((String, Compatibility) -> Void)?
 
     private static let devicesKey = "RegionMirror.pairedDevices"
 
@@ -116,6 +117,8 @@ public final class MirrorServer {
         var key: SymmetricKey?
         var deviceName = ""
         var gotFirst = false
+        /// Set once catch-up has been sent, so live updates cannot overtake it.
+        var live = false
         init(_ fc: FramedConnection) { self.fc = fc }
     }
 
@@ -145,7 +148,7 @@ public final class MirrorServer {
             s.fc.cancel(); return
         }
         switch msg {
-        case .resume(let ep, let last): sendCatchUp(s, epoch: ep, lastSeq: last)
+        case .resume(let ep, let last, let v, let m): sendCatchUp(s, epoch: ep, lastSeq: last, version: v, minVersion: m)
         case .resend(let id): DispatchQueue.main.async { self.onResendRequest?(id) }
         case .ping: break
         }
@@ -183,19 +186,29 @@ public final class MirrorServer {
             let key = SymmetricKey(data: raw)
             guard let plain = try? MirrorCrypto.open(Data(rest.dropFirst(36)), key: key),
                   let msg = try? Coding.dec.decode(ClientMessage.self, from: plain),
-                  case .resume(let ep, let last) = msg else { reject(s); return }
+                  case .resume(let ep, let last, let v, let m) = msg else { reject(s); return }
             s.key = key
             s.deviceName = pairedDevices.first { $0.id == id }?.name ?? "Phone"
             s.fc.send(Data([0x01]))
-            sendCatchUp(s, epoch: ep, lastSeq: last)
+            sendCatchUp(s, epoch: ep, lastSeq: last, version: v, minVersion: m)
         } else {
             reject(s)
         }
         notifyDevices()
     }
 
-    private func sendCatchUp(_ s: Session, epoch: String, lastSeq: UInt64) {
-        send(.hello(epoch: self.epoch, seq: seq, macName: macName), to: s)
+    private func sendCatchUp(_ s: Session, epoch: String, lastSeq: UInt64, version: Int?, minVersion: Int?) {
+        send(.hello(epoch: self.epoch, seq: seq, macName: macName, version: Wire.version, minVersion: Wire.minVersion), to: s)
+        let compat = Compatibility.check(peerVersion: version, peerMinVersion: minVersion)
+        guard compat == .ok else {
+            // The phone reads our version from the hello and says which app to update.
+            let name = s.deviceName
+            s.key = nil
+            queue.asyncAfter(deadline: .now() + 0.5) { s.fc.cancel() }
+            DispatchQueue.main.async { self.onVersionMismatch?(name, compat) }
+            return
+        }
+        s.live = true
         send(.regions(regions), to: s)
         let from = epoch == self.epoch ? lastSeq : 0
         for var u in ring where u.seq > from {
@@ -210,7 +223,7 @@ public final class MirrorServer {
     }
 
     private func broadcast(_ m: ServerMessage) {
-        for s in sessions.values where s.key != nil { send(m, to: s) }
+        for s in sessions.values where s.key != nil && s.live { send(m, to: s) }
     }
 
     private func notifyDevices() {
