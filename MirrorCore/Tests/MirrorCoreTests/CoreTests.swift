@@ -131,3 +131,12 @@ final class VersionTests: XCTestCase {
         XCTAssertEqual(Compatibility.check(peerVersion: nil, peerMinVersion: nil, version: 3, minVersion: 2), .peerTooOld)
     }
 }
+
+final class RegionStepperTests: XCTestCase {
+    func testWrapsBothWays() {
+        XCTAssertEqual(RegionStepper.id(in: ["a", "b", "c"], from: "c", step: 1), "a")
+        XCTAssertEqual(RegionStepper.id(in: ["a", "b", "c"], from: "a", step: -1), "c")
+        XCTAssertEqual(RegionStepper.id(in: ["a", "b"], from: "gone", step: 1), "a")
+        XCTAssertNil(RegionStepper.id(in: [], from: nil, step: 1))
+    }
+}

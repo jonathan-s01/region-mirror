@@ -173,6 +173,17 @@ final class Model: ObservableObject {
 
     // MARK: reading
 
+    /// Shows the next (or previous) region and says which it is.
+    func stepRegion(_ step: Int) {
+        guard let id = RegionStepper.id(in: regions.map(\.id), from: selected, step: step),
+              let r = regions.first(where: { $0.id == id }) else { return }
+        selected = id
+        var s = "\(r.name), \(r.status.spoken)"
+        if unread(id) > 0 { s += ", \(unread(id)) unread" }
+        // Let the new screen settle, or its focus change cuts the announcement off.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.say(s) }
+    }
+
     func unread(_ id: String) -> Int { feeds[id]?.filter { !$0.read }.count ?? 0 }
 
     func markAllRead(_ id: String) {

@@ -78,6 +78,15 @@ public enum ClientMessage: Codable, Sendable {
     case ping
 }
 
+public enum RegionStepper {
+    /// The region `step` places after `current`, wrapping round. With no current region, the first or last.
+    public static func id(in ids: [String], from current: String?, step: Int) -> String? {
+        guard !ids.isEmpty else { return nil }
+        guard let current, let i = ids.firstIndex(of: current) else { return step < 0 ? ids.last : ids.first }
+        return ids[((i + step) % ids.count + ids.count) % ids.count]
+    }
+}
+
 public enum Delta {
     /// The part of `new` that was not in `old`, when `new` extends `old`. Otherwise all of `new`.
     public static func newPart(old: String?, new: String) -> String {

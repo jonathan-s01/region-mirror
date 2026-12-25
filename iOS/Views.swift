@@ -39,6 +39,7 @@ struct RootView: View {
                 Text("Pick a region").foregroundStyle(.secondary)
             }
         }
+        .background(RegionRotor { model.stepRegion($0) })
         .sheet(isPresented: $showConnect) { ConnectView() }
         .sheet(isPresented: $showSettings) { SettingsSheet() }
     }
@@ -91,7 +92,11 @@ struct FeedView: View {
         let items = model.feeds[region.id] ?? []
         ScrollViewReader { proxy in
             List {
-                if items.isEmpty { Text("Waiting for new text…").foregroundStyle(.secondary) }
+                if items.isEmpty {
+                    Text("Waiting for new text…").foregroundStyle(.secondary)
+                        .accessibilityAction(named: "Next region") { model.stepRegion(1) }
+                        .accessibilityAction(named: "Previous region") { model.stepRegion(-1) }
+                }
                 ForEach(items) { item in
                     Row(region: region.id, item: item)
                         .id(item.id)
@@ -117,6 +122,7 @@ struct FeedView: View {
         @EnvironmentObject var model: Model
         let region: String
         let item: FeedItem
+        @State private var sharing = false
         var spokenLabel: String {
             var s = item.text
             if item.isReset { s = "Reset. " + s }
@@ -133,11 +139,50 @@ struct FeedView: View {
             .accessibilityLabel(spokenLabel)
             .accessibilityAddTraits(item.read ? [] : .isHeader)
             .accessibilityAction(named: "Copy") { UIPasteboard.general.string = item.text }
+            .accessibilityAction(named: "Share") { sharing = true }
             .accessibilityAction(named: "Mark read") { model.markRead(region, item.id) }
+            .accessibilityAction(named: "Next region") { model.stepRegion(1) }
+            .accessibilityAction(named: "Previous region") { model.stepRegion(-1) }
+            .sheet(isPresented: $sharing) { ShareSheet(text: item.text) }
             .contextMenu {
                 Button("Copy") { UIPasteboard.general.string = item.text }
                 ShareLink(item: item.text)
             }
+        }
+    }
+}
+
+struct ShareSheet: UIViewControllerRepresentable {
+    let text: String
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [text], applicationActivities: nil)
+    }
+    func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
+}
+
+/// A "Next region" VoiceOver rotor. SwiftUI rotors can only move between elements on screen, so this
+/// uses UIKit's, set on the window: swiping down shows the next region, swiping up the previous one.
+struct RegionRotor: UIViewRepresentable {
+    let step: (Int) -> Void
+
+    func makeUIView(context: Context) -> Probe { Probe() }
+    func updateUIView(_ v: Probe, context: Context) { v.step = step; v.install() }
+
+    final class Probe: UIView {
+        var step: ((Int) -> Void)?
+
+        override func didMoveToWindow() { super.didMoveToWindow(); install() }
+
+        func install() {
+            guard let window else { return }
+            let rotor = UIAccessibilityCustomRotor(name: "Next region") { [weak self] predicate in
+                self?.step?(predicate.searchDirection == .next ? 1 : -1)
+                guard let target = predicate.currentItem.targetElement else { return nil }
+                return UIAccessibilityCustomRotorItemResult(targetElement: target, targetRange: nil)
+            }
+            var rotors = (window.accessibilityCustomRotors ?? []).filter { $0.name != rotor.name }
+            rotors.append(rotor)
+            window.accessibilityCustomRotors = rotors
         }
     }
 }
