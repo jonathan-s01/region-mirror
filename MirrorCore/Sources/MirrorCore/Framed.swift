@@ -44,7 +44,10 @@ final class FramedConnection: FrameLink {
         guard !closed else { return }
         closed = true
         conn.cancel()
-        onClose?(e)
+        let closedHandler = onClose
+        // The handlers hold on to the connection, so let go of them.
+        onReady = nil; onFrame = nil; onClose = nil; onKind = nil; onActivity = nil; onDrain = nil
+        closedHandler?(e)
     }
 
     private func receive() {

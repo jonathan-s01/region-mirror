@@ -56,7 +56,7 @@ final class Marker {
     private func confirm() {
         guard let el = current else { finish(); return }
         finish()
-        var win = AX.window(of: el)
+        var win = AX.role(el) == "AXWindow" ? el : AX.window(of: el)
         if win == nil {   // walk up to the window
             var c = el
             while let p = AX.parent(c) { if AX.role(p) == "AXWindow" { win = p; break }; c = p }

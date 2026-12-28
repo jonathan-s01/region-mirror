@@ -152,7 +152,7 @@ public final class MirrorServer {
         queue.async {
             self.seq += 1
             let u = Update(seq: self.seq, regionID: regionID, kind: kind, messageID: messageID,
-                           text: text, time: Date().timeIntervalSince1970)
+                           text: Update.clip(text), time: Date().timeIntervalSince1970)
             self.ring.append(u)
             self.broadcast(.update(u))
         }

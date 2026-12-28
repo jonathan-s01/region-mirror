@@ -7,6 +7,8 @@ enum BLE {
     static let name = CBUUID(string: "6E2A0002-7C1B-4F7E-9B0E-52A6D3C1A9F4")
     static let toMac = CBUUID(string: "6E2A0003-7C1B-4F7E-9B0E-52A6D3C1A9F4")
     static let toPhone = CBUUID(string: "6E2A0004-7C1B-4F7E-9B0E-52A6D3C1A9F4")
+    /// A GATT value is never longer than this, whatever the connection allows.
+    static let maxValue = 512
 }
 
 /// Mac side. Hands the server one link per subscribed phone.
@@ -58,7 +60,7 @@ final class BLEPeripheral: NSObject, CBPeripheralManagerDelegate {
         let id = central.identifier
         links[id]?.finish(nil)
         let link = ChunkedLink()
-        link.maxChunk = { central.maximumUpdateValueLength }
+        link.maxChunk = { min(BLE.maxValue, central.maximumUpdateValueLength) }
         link.write = { [weak self] data in
             guard let self, let out = self.toPhone else { return false }
             return self.manager.updateValue(data, for: out, onSubscribedCentrals: [central])
@@ -97,6 +99,8 @@ final class BLECentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     private var toMac: CBCharacteristic?
     private var toPhone: CBCharacteristic?
     private var writing = false
+    /// `active` is still closing its last connection, so its callbacks belong to that one.
+    private var closingLast = false
     private var sweep: DispatchSourceTimer?
     /// Called on the queue with the Macs in range: identifier and advertised name.
     var onFound: (([UUID: String]) -> Void)?
@@ -133,7 +137,9 @@ final class BLECentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         guard manager.state == .poweredOn, let p = found[id]?.peripheral else { return nil }
         link?.finish(nil)
         let l = ChunkedLink()
-        l.maxChunk = { [weak p] in p?.maximumWriteValueLength(for: .withResponse) ?? 20 }
+        // The limit for writes with a response is 512 even when a packet holds less. A longer write is then cut up
+        // and reaches the Mac as several requests, which would look like missing chunks. The other limit is one packet.
+        l.maxChunk = { [weak p] in min(BLE.maxValue, p?.maximumWriteValueLength(for: .withoutResponse) ?? 20) }
         l.write = { [weak self, weak l] data in
             guard let self, self.link === l, let p = self.active, let c = self.toMac, !self.writing else { return false }
             self.writing = true
@@ -144,15 +150,24 @@ final class BLECentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
             guard let self, self.link === l else { return }
             self.link = nil
             self.toMac = nil; self.toPhone = nil; self.writing = false
-            if let p = self.active { self.manager.cancelPeripheralConnection(p) }
+            if let p = self.active, self.manager.state == .poweredOn { self.manager.cancelPeripheralConnection(p) }
             self.active = nil
         }
         link = l
         active = p
         p.delegate = self
-        manager.connect(p)
+        closingLast = p.state != .disconnected
+        if !closingLast { manager.connect(p) }
         return l
     }
+
+    func stop() {
+        link?.finish(nil)
+        if manager.state == .poweredOn { manager.stopScan() }
+        manager.delegate = nil
+    }
+
+    private func isCurrent(_ p: CBPeripheral) -> Bool { p === active && !closingLast }
 
     // MARK: central
 
@@ -165,34 +180,42 @@ final class BLECentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     }
 
     func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral, advertisementData: [String: Any], rssi: NSNumber) {
-        let name = advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? p.name ?? "Mac"
+        // The name comes in a separate packet, so some reports lack it.
+        let name = advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? found[p.identifier]?.name ?? p.name ?? "Mac"
         let isNew = found[p.identifier]?.name != name
         found[p.identifier] = (p, name, Date())
         if isNew { report() }
     }
 
     func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) {
-        if p === active { p.discoverServices([BLE.service]) }
+        if isCurrent(p) { p.discoverServices([BLE.service]) }
     }
 
     func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
-        if p === active { link?.finish(error ?? MirrorError.protocolViolation) }
+        if isCurrent(p) { link?.finish(error ?? MirrorError.protocolViolation) }
     }
 
     func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
-        if p === active { link?.finish(error) }
+        guard p === active else { return }
+        if closingLast { closingLast = false; c.connect(p) } else { link?.finish(error) }
     }
 
     // MARK: peripheral
 
     func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
-        guard p === active else { return }
+        guard isCurrent(p) else { return }
         guard let s = p.services?.first(where: { $0.uuid == BLE.service }) else { link?.finish(MirrorError.protocolViolation); return }
         p.discoverCharacteristics([BLE.name, BLE.toMac, BLE.toPhone], for: s)
     }
 
+    /// The Mac app quit or restarted its service while the radio connection stayed up.
+    func peripheral(_ p: CBPeripheral, didModifyServices invalidated: [CBService]) {
+        guard isCurrent(p), invalidated.contains(where: { $0.uuid == BLE.service }) else { return }
+        if toMac == nil { p.discoverServices([BLE.service]) } else { link?.finish(MirrorError.protocolViolation) }
+    }
+
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
-        guard p === active else { return }
+        guard isCurrent(p) else { return }
         let all = s.characteristics ?? []
         toMac = all.first { $0.uuid == BLE.toMac }
         toPhone = all.first { $0.uuid == BLE.toPhone }
@@ -203,7 +226,7 @@ final class BLECentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     }
 
     func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
-        guard p === active, let v = c.value else { return }
+        guard isCurrent(p), let v = c.value else { return }
         if c.uuid == BLE.name {
             link?.peerName = String(data: v, encoding: .utf8)
             if let out = toPhone { p.setNotifyValue(true, for: out) }
@@ -213,12 +236,12 @@ final class BLECentral: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     }
 
     func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor c: CBCharacteristic, error: Error?) {
-        guard p === active else { return }
+        guard isCurrent(p) else { return }
         if let error { link?.finish(error) } else if c.isNotifying { link?.ready() }
     }
 
     func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) {
-        guard p === active else { return }
+        guard isCurrent(p) else { return }
         writing = false
         if let error { link?.finish(error) } else { link?.pump() }
     }

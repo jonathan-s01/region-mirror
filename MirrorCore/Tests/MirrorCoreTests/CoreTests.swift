@@ -453,3 +453,121 @@ final class BluetoothTests: XCTestCase {
         XCTAssertEqual(texts, [start, start + "end"])
     }
 }
+
+/// Bugs found in the December 2026 review.
+final class ReviewTests: XCTestCase {
+    private func listener(_ port: NWEndpoint.Port, onConnection: @escaping (FramedConnection) -> Void) throws -> NWListener {
+        let l = try NWListener(using: .mirror(), on: port)
+        l.newConnectionHandler = { onConnection(FramedConnection($0)) }
+        l.start(queue: .global())
+        return l
+    }
+
+    func testImpostorCannotCompletePairing() throws {
+        var held: FramedConnection?
+        let l = try listener(47_321) { c in
+            held = c
+            c.onFrame = { [weak c] _ in c?.send(Data([0x01])) }
+            c.start(queue: .global())
+        }
+        defer { l.cancel(); held?.cancel() }
+        let client = MirrorClient(deviceName: "P")
+        let ended = expectation(description: "ended")
+        client.onConnection = {
+            if case .connected = $0 { XCTFail("connected to an unverified Mac") }
+            if $0 == .idle { ended.fulfill() }
+        }
+        client.connect(endpoint: .hostPort(host: "127.0.0.1", port: 47_321), name: "X-\(UUID())", code: "123456")
+        wait(for: [ended], timeout: 5)
+    }
+
+    func testNewsOfAnEndedConnectionIsDropped() throws {
+        let server = MirrorServer(macName: "TestMac")
+        try server.start(port: 47_322)
+        defer { server.stop() }
+        let code = server.beginPairing()
+        let client = MirrorClient(deviceName: "P")
+        let mac = "Stale-\(UUID())"
+        defer { client.forget(mac); server.forget(client.deviceID) }
+        var states: [MirrorClient.ConnectionState] = []
+        client.onConnection = { states.append($0) }
+        client.connect(endpoint: .hostPort(host: "127.0.0.1", port: 47_322), name: mac, code: code)
+        sleep(1)   // connects, while its callbacks wait for the main queue
+        XCTAssertTrue(client.isPaired(with: mac))
+        client.disconnect()
+        RunLoop.main.run(until: Date() + 0.3)
+        XCTAssertEqual(states, [])
+    }
+
+    func testClosedConnectionIsReleased() throws {
+        let l = try listener(47_323) { _ in }
+        defer { l.cancel() }
+        weak var gone: FramedConnection?
+        let closed = expectation(description: "closed")
+        do {
+            let c = FramedConnection(NWConnection(host: "127.0.0.1", port: 47_323, using: .mirror()))
+            c.onReady = { c.cancel() }
+            c.onClose = { _ in closed.fulfill() }
+            c.start(queue: .main)
+            gone = c
+        }
+        wait(for: [closed], timeout: 5)
+        RunLoop.main.run(until: Date() + 0.3)
+        XCTAssertNil(gone)
+    }
+
+    func testVeryLongTextStillFitsAFrame() throws {
+        XCTAssertEqual(Update.clip("short"), "short")
+        for piece in ["\u{1B}", "é/\"\n", "🦊"] {
+            let long = String(repeating: piece, count: 5_000_000 / piece.utf8.count) + "end"
+            let u = Update(seq: 1, regionID: "r", kind: .reset, messageID: 1, text: Update.clip(long), time: 0)
+            XCTAssertTrue(u.text.hasSuffix("end"))
+            XCTAssertFalse(u.text.contains("\u{FFFD}"))
+            XCTAssertLessThan(try JSONEncoder().encode(ServerMessage.update(u)).count, FrameBuffer.maxFrame - 100)
+        }
+    }
+
+    func testStreamingMessageIsFinishedWhenItVanishes() {
+        let t = Date()
+        for (header, next) in [([], ["w", "x", "y", "z"]), (["H", "F"], ["H", "F", "u", "v", "w", "x", "y"])] {
+            var d = ChangeDetector()
+            _ = d.ingest(header + ["1", "2", "3", "4"], now: t)
+            let id = d.ingest(header + ["1", "2", "3", "4", "Hel"], now: t).first?.messageID
+            let e = d.ingest(next, now: t)
+            XCTAssertEqual(e.map(\.kind), [.final, .reset])
+            XCTAssertEqual(e.first, .init(kind: .final, messageID: id ?? -1, text: "Hel"))
+        }
+        // Scrolled away to older history: nothing new, but the message is over.
+        var d = ChangeDetector()
+        _ = d.ingest(["3", "4"], now: t)
+        _ = d.ingest(["3", "4", "Hel"], now: t)
+        XCTAssertEqual(d.ingest(["2", "3", "4"], now: t).map(\.kind), [.final])
+        XCTAssertTrue(d.tick(now: t + 5).isEmpty)
+    }
+
+    func testReformattedTextIsNotReadAgain() {
+        XCTAssertEqual(Delta.newPart(old: "The answer is **bo", new: "The answer is bold now"), "bold now")
+        XCTAssertEqual(Delta.newPart(old: "Same text", new: "Same text"), "")
+        XCTAssertEqual(Delta.newPart(old: "Building the app", new: "Finished"), "Finished")
+    }
+
+    func testFallingBackIsNotANewConnection() {
+        var n = ConnectionNews()
+        XCTAssertFalse(n.failed(wasConnected: false))
+        XCTAssertTrue(n.connected())
+        // The network is tried and fails, then Bluetooth connects again.
+        XCTAssertFalse(n.failed(wasConnected: false))
+        XCTAssertFalse(n.connected())
+        // Both fail.
+        XCTAssertFalse(n.failed(wasConnected: false))
+        XCTAssertTrue(n.failed(wasConnected: false))
+        XCTAssertFalse(n.nothingToTry())
+        XCTAssertTrue(n.connected())
+        // A working link drops.
+        XCTAssertTrue(n.failed(wasConnected: true))
+        XCTAssertTrue(n.connected())
+        XCTAssertFalse(n.nothingToTry())
+        XCTAssertFalse(n.failed(wasConnected: false))
+        XCTAssertTrue(n.nothingToTry())
+    }
+}

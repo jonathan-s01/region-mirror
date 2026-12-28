@@ -13,6 +13,8 @@ final class AppState: ObservableObject {
     /// Why the last code stopped working, if nobody paired with it.
     @Published var pairingProblem: String?
     private var activity: NSObjectProtocol?
+    /// When each phone last disconnected.
+    private var lastSeen: [String: Date] = [:]
 
     @AppStorage("pollMs") var pollMs = 250
     @AppStorage("stability") var stability = 1.5
@@ -37,8 +39,10 @@ final class AppState: ObservableObject {
         server.onConnectedDevices = { [weak self] names in
             guard let self else { return }
             let new = Set(names).subtracting(self.connected)
+            for gone in Set(self.connected).subtracting(names) { self.lastSeen[gone] = Date() }
             self.connected = names
-            if let n = new.first, self.announceOnMac { Speech.say("\(n) connected") }
+            // A phone changing links is away for up to 12 seconds. That is not news.
+            if let n = new.first(where: { self.lastSeen[$0].map { Date().timeIntervalSince($0) > 30 } ?? true }), self.announceOnMac { Speech.say("\(n) connected") }
         }
         server.onPaired = { [weak self] name in
             self?.pairingCode = nil

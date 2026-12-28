@@ -52,6 +52,8 @@ public final class MirrorClient {
     private var cursor = CatchUpCursor()
     private var liveness = Liveness()
     private var watchdog: DispatchSourceTimer?
+    /// Main queue only. Goes up with each connect or disconnect, so news about an earlier connection is dropped.
+    private var attempt = 0
 
     public let deviceID: String
     public let deviceName: String
@@ -120,6 +122,7 @@ public final class MirrorClient {
                 c.onFound = { [weak self] found in self?.bluetoothMacs = found; self?.reportMacs() }
                 self.central = c
             } else if !on {
+                self.central?.stop()
                 self.central = nil
                 self.bluetoothMacs = [:]
                 self.reportMacs()
@@ -136,18 +139,19 @@ public final class MirrorClient {
     /// Connect over `route`, pairing first if a code is given.
     public func connect(_ mac: DiscoveredMac, over route: Route, code: String? = nil) {
         disconnect()
+        let attempt = attempt
         queue.async {
             switch route {
             case .network:
                 guard let e = mac.endpoint else { break }
-                self.open(FramedConnection(NWConnection(to: e, using: .mirror())), name: mac.name, code: code)
+                self.open(FramedConnection(NWConnection(to: e, using: .mirror())), name: mac.name, code: code, attempt: attempt)
                 return
             case .bluetooth:
                 guard let id = mac.bluetoothID, let link = self.central?.open(id) else { break }
-                self.open(link, name: mac.name, code: code)
+                self.open(link, name: mac.name, code: code, attempt: attempt)
                 return
             }
-            self.main { self.onConnection?(.failed("Could not connect")) }
+            self.report(attempt) { self.onConnection?(.failed("Could not connect")) }
         }
     }
 
@@ -155,7 +159,7 @@ public final class MirrorClient {
         connect(DiscoveredMac(name: name, endpoint: endpoint), over: .network, code: code)
     }
 
-    private func open(_ link: FrameLink, name shortName: String, code: String?) {
+    private func open(_ link: FrameLink, name shortName: String, code: String?, attempt: Int) {
         var name = shortName
         let fc = link
         self.fc = fc
@@ -163,8 +167,8 @@ public final class MirrorClient {
         var codeKey: SymmetricKey?
         if let code { codeKey = MirrorCrypto.key(fromCode: code) }
         var stage = 0
-        self.main { self.onConnection?(.connecting(name)) }
-        fc.onKind = { [weak self] k in self?.main { self?.onLink?(k) } }
+        self.report(attempt) { self.onConnection?(.connecting(name)) }
+        fc.onKind = { [weak self] k in self?.report(attempt) { self?.onLink?(k) } }
         fc.onActivity = { [weak self] in self?.liveness.heard(ping: false) }
         fc.onReady = { [weak self] in
             guard let self else { return }
@@ -180,7 +184,7 @@ public final class MirrorClient {
                     fc.send(Data([1]) + Data(self.deviceID.utf8) + (try MirrorCrypto.seal(msg, key: k)))
                     self.key = k
                 } else {
-                    self.main { self.onConnection?(.needsPairing(name)) }
+                    self.report(attempt) { self.onConnection?(.needsPairing(name)) }
                     self.fc = nil
                     fc.onClose = nil
                     fc.cancel()
@@ -201,20 +205,23 @@ public final class MirrorClient {
                     let k = SymmetricKey(data: raw)
                     self.key = k
                     self.sendSealed(self.resumeMessage())
-                case 0x01: break
+                case 0x01:
+                    // Only answers a resume. Anyone can send this byte, so it does not complete a pairing.
+                    guard codeKey == nil else { fc.cancel(); return }
                 default:
-                    self.main { self.onConnection?(codeKey == nil ? .needsPairing(name) : .failed("Wrong or expired code")) }
+                    self.report(attempt) { self.onConnection?(codeKey == nil ? .needsPairing(name) : .failed("Wrong or expired code")) }
                     self.fc = nil
                     fc.onClose = nil
                     fc.cancel()
                     return
                 }
                 self.liveness.authenticated = true
-                self.main { self.onConnection?(.connected(name)) }
+                self.report(attempt) { self.onConnection?(.connected(name)) }
                 return
             }
-            guard let key = self.key, let packed = try? MirrorCrypto.open(data, key: key),
-                  let plain = try? Packing.unpack(packed),
+            // Not from the paired Mac, or damaged. The Mac treats the phone the same way.
+            guard let key = self.key, let packed = try? MirrorCrypto.open(data, key: key) else { fc.cancel(); return }
+            guard let plain = try? Packing.unpack(packed),
                   var msg = try? Coding.dec.decode(ServerMessage.self, from: plain) else { return }
             if case .update(let u) = msg {
                 // A delta that does not fit means the two ends disagree. Reconnecting starts afresh.
@@ -231,7 +238,7 @@ public final class MirrorClient {
                     self.fc = nil
                     fc.onClose = nil
                     fc.cancel()
-                    self.main { self.onLink?(.none); self.onConnection?(.incompatible(text)) }
+                    self.report(attempt) { self.onLink?(.none); self.onConnection?(.incompatible(text)) }
                     return
                 }
                 self.cursor.hello(epoch: ep)
@@ -248,16 +255,16 @@ public final class MirrorClient {
         fc.onClose = { [weak self] err in
             guard let self, self.fc === fc else { return }
             self.fc = nil
-            self.main {
+            self.report(attempt) {
                 self.onLink?(.none)
                 self.onConnection?(err == nil ? .idle : .failed("Connection lost"))
             }
         }
         fc.start(queue: self.queue)
-        self.watch(fc)
+        self.watch(fc, attempt)
     }
 
-    private func watch(_ watched: FrameLink) {
+    private func watch(_ watched: FrameLink, _ attempt: Int) {
         watchdog?.cancel()
         liveness = Liveness()
         let t = DispatchSource.makeTimerSource(queue: queue)
@@ -270,7 +277,7 @@ public final class MirrorClient {
             self.fc = nil
             watched.onClose = nil
             watched.cancel()
-            self.main { self.onLink?(.none); self.onConnection?(.failed(text)) }
+            self.report(attempt) { self.onLink?(.none); self.onConnection?(.failed(text)) }
         }
         t.resume()
         watchdog = t
@@ -283,6 +290,7 @@ public final class MirrorClient {
     public func requestResend(regionID: String) { queue.async { self.sendSealed(.resend(regionID: regionID)) } }
 
     public func disconnect() {
+        attempt += 1
         queue.sync {
             watchdog?.cancel(); watchdog = nil
             let f = fc; fc = nil
@@ -295,6 +303,10 @@ public final class MirrorClient {
     private func sendSealed(_ m: ClientMessage) {
         guard let fc, let key, let d = try? Coding.enc.encode(m), let s = try? MirrorCrypto.seal(d, key: key) else { return }
         fc.send(s)
+    }
+
+    private func report(_ attempt: Int, _ f: @escaping () -> Void) {
+        main { if self.attempt == attempt { f() } }
     }
 
     private func main(_ f: @escaping () -> Void) { DispatchQueue.main.async(execute: f) }
