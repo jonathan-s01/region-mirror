@@ -22,7 +22,7 @@ final class RegionTracker: ObservableObject, Identifiable {
     @Published var name: String
     @Published private(set) var status: RegionStatus = .lost
     @Published var mode: Mode { didSet { emptyPolls = 0; detector.reset(); onChange?() } }
-    @Published var paused = false { didSet { setStatus(paused ? .paused : (usingOCR ? .ocr : .tracking)) } }
+    @Published var paused = false { didSet { setStatus(paused ? .paused : element == nil ? .lost : usingOCR ? .ocr : .tracking) } }
     var descriptor: RegionDescriptor
 
     var onEvent: ((RegionTracker, ChangeDetector.Event) -> Void)?
@@ -66,6 +66,8 @@ final class RegionTracker: ObservableObject, Identifiable {
     }
 
     func detach() {
+        // A read still waiting would find a removed region again and start tracking it.
+        debounce?.cancel(); debounce = nil
         if let o = observer {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(o), .defaultMode)
         }
@@ -118,6 +120,7 @@ final class RegionTracker: ObservableObject, Identifiable {
     }
 
     private func scheduleSoon() {
+        guard element != nil else { return }
         debounce?.cancel()
         let w = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.poll() } }
         debounce = w

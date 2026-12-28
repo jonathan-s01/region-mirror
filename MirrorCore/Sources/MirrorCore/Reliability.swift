@@ -15,6 +15,19 @@ struct UpdateRing {
     func since(_ seq: UInt64) -> [Update] { updates.filter { $0.seq > seq } }
 }
 
+extension Update {
+    /// Text this long still fits in a frame when every byte needs a six-byte JSON escape. A frame over the limit
+    /// would close the connection, and again after every reconnect, because catch-up sends it again.
+    static let maxTextBytes = 512 * 1024
+
+    /// The end of `text`, which is the newest part, if it is too long to send.
+    static func clip(_ text: String) -> String {
+        guard text.utf8.count > maxTextBytes else { return text }
+        // Do not start in the middle of a character.
+        return "…" + String(decoding: text.utf8.suffix(maxTextBytes).drop { $0 & 0xC0 == 0x80 }, as: UTF8.self)
+    }
+}
+
 /// One pairing code: valid for a short time and a few tries.
 struct PairingWindow {
     static let lifetime: TimeInterval = 120

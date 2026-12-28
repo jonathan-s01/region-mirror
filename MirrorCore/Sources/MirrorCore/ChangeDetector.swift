@@ -112,6 +112,13 @@ public struct ChangeDetector {
         blocks = new; ids = newIDs
         lastChange = now
 
+        // A message that was still growing and is gone now will not grow any more.
+        var events: [Event] = []
+        if let o = openID, !newIDs.contains(o) {
+            if let at = old.ids.firstIndex(of: o) { events.append(Event(kind: .final, messageID: o, text: old.blocks[at])) }
+            openID = nil
+        }
+
         if matched == 0 {
             // A status line or other tiny region that simply changed is new text; anything bigger was rewritten.
             if old.blocks.count <= 2 && new.count <= 2 {
@@ -120,23 +127,22 @@ public struct ChangeDetector {
                 openID = nil
                 let id = allocate()
                 latestID = ids.last
-                return [Event(kind: .reset, messageID: id, text: new.joined(separator: "\n"))]
+                return events + [Event(kind: .reset, messageID: id, text: new.joined(separator: "\n"))]
             }
         } else if matched * 2 < min(old.blocks.count, new.count) {
             // Only a little survives, such as a header and footer around a switched chat.
+            if let o = openID, let t = text(of: o) { events.append(Event(kind: .final, messageID: o, text: t)) }
             openID = nil
             let id = allocate()
             latestID = ids.last
-            return [Event(kind: .reset, messageID: id, text: new.joined(separator: "\n"))]
+            return events + [Event(kind: .reset, messageID: id, text: new.joined(separator: "\n"))]
         }
         // Additions above the first surviving block are older history scrolled into view, so they are not sent.
 
         let changed = (grown + added).sorted()
-        guard let lastIndex = changed.last else { return [] }
-        var events: [Event] = []
+        guard let lastIndex = changed.last else { return events }
         if let o = openID, !changed.contains(where: { newIDs[$0] == o }) {
-            let finalText = text(of: o) ?? old.ids.firstIndex(of: o).map { old.blocks[$0] }
-            if let finalText { events.append(Event(kind: .final, messageID: o, text: finalText)) }
+            if let t = text(of: o) { events.append(Event(kind: .final, messageID: o, text: t)) }
         }
         for n in changed {
             events.append(Event(kind: n == lastIndex ? .partial : .final, messageID: newIDs[n], text: new[n]))

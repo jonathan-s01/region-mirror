@@ -2,6 +2,36 @@ import Foundation
 
 public enum Route: Hashable, Sendable { case network, bluetooth }
 
+/// Decides when to say "Connected" and "Connection lost", so that trying a better link and falling back to the
+/// old one is not announced as a new connection every time.
+public struct ConnectionNews: Sendable {
+    /// The person was told that there is a connection, and not that it ended.
+    private var toldConnected = false
+    /// Moving to another link failed, and the fallback has not been tried yet.
+    private var fallingBack = false
+
+    public init() {}
+
+    /// True if "Connected" should be said.
+    public mutating func connected() -> Bool {
+        defer { toldConnected = true; fallingBack = false }
+        return !toldConnected
+    }
+
+    /// True if "Connection lost" should be said. `wasConnected` is false when an attempt failed before connecting.
+    public mutating func failed(wasConnected: Bool) -> Bool {
+        guard toldConnected else { return false }
+        if !wasConnected && !fallingBack { fallingBack = true; return false }
+        reset()
+        return true
+    }
+
+    /// Nothing is left to connect to. True if "Connection lost" should be said.
+    public mutating func nothingToTry() -> Bool { fallingBack && failed(wasConnected: false) }
+
+    public mutating func reset() { self = ConnectionNews() }
+}
+
 /// Decides when to connect and over what: the network when it works, Bluetooth when it does not.
 public struct LinkChooser: Sendable {
     /// How long to look for the network before settling for Bluetooth.

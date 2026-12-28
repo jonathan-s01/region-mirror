@@ -49,7 +49,9 @@ final class Hotkeys {
             var hk = EventHotKeyID()
             GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
                               nil, MemoryLayout<EventHotKeyID>.size, nil, &hk)
-            DispatchQueue.main.async { Hotkeys.shared.handlers[hk.id]?() }
+            // Not through the main dispatch queue: marking opens a dialog, and that queue would stand still until it closed.
+            let id = hk.id
+            RunLoop.main.perform(inModes: [.common]) { Hotkeys.shared.handlers[id]?() }
             return noErr
         }, 1, &spec, nil, nil)
     }

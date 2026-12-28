@@ -254,6 +254,7 @@ struct SettingsSheet: View {
                 }
                 Section {
                     Toggle("Keep screen on while connected", isOn: model.$keepAwake)
+                        .onChange(of: model.keepAwake) { _, _ in model.updateIdleTimer() }
                     Toggle("Use Bluetooth when there is no network", isOn: Binding(get: { model.bluetooth }, set: { model.setBluetooth($0) }))
                     Stepper("History: \(model.historyLimit) messages per region", value: model.$historyLimit, in: 20...1000, step: 20)
                     Text("iOS pauses the app when it is in the background or the screen locks, so keep it open.").font(.caption)

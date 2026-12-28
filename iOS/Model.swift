@@ -26,7 +26,7 @@ struct FeedItem: Identifiable, Equatable {
 @MainActor
 final class Model: ObservableObject {
     @Published var macs: [DiscoveredMac] = []
-    @Published var state: MirrorClient.ConnectionState = .idle
+    @Published var state: MirrorClient.ConnectionState = .idle { didSet { updateIdleTimer() } }
     @Published var link: LinkKind = .none
     @Published var regions: [RegionInfo] = []
     @Published var feeds: [String: [FeedItem]] = [:]
@@ -40,8 +40,7 @@ final class Model: ObservableObject {
     private var route: Route?
     private var ticker: Timer?
     private var spokenLink: LinkKind = .none
-    /// Moving from one link to another while connected, so "Connected" is not said again.
-    private var switching = false
+    private var news = ConnectionNews()
 
     let client = MirrorClient(deviceName: UIDevice.current.name)
     private let synth = AVSpeechSynthesizer()
@@ -76,6 +75,12 @@ final class Model: ObservableObject {
         UserDefaults.standard.set(try? JSONEncoder().encode(settings), forKey: "regionSettings")
     }
 
+    func updateIdleTimer() {
+        var connected = false
+        if case .connected = state { connected = true }
+        UIApplication.shared.isIdleTimerDisabled = keepAwake && connected
+    }
+
     func settings(for id: String) -> RegionSettings { settings[id] ?? RegionSettings() }
 
     // MARK: connection
@@ -91,14 +96,16 @@ final class Model: ObservableObject {
         if case .needsPairing = state { return }
         // The Mac last used, or any paired one.
         let paired = macs.filter { client.isPaired(with: $0.name) }
-        guard let mac = paired.first(where: { $0.name == target?.name }) ?? paired.first else { return }
+        guard let mac = paired.first(where: { $0.name == target?.name }) ?? paired.first else {
+            if news.nothingToTry() { say("Connection lost") }
+            return
+        }
         var current: Route?
         var connecting = false
         if case .connected = state { current = route }
         if case .connecting = state { connecting = true }
         guard let next = chooser.next(network: mac.routes.contains(.network), bluetooth: mac.routes.contains(.bluetooth),
                                       current: current, connecting: connecting) else { return }
-        switching = current != nil
         start(mac, over: next)
     }
 
@@ -113,6 +120,7 @@ final class Model: ObservableObject {
         incompatible = nil
         disconnected = false
         pairingInProgress = false
+        news.reset()
         start(m, over: chooser.preferred(m.routes))
     }
 
@@ -120,18 +128,20 @@ final class Model: ObservableObject {
         incompatible = nil
         disconnected = false
         pairingInProgress = true
+        news.reset()
         start(m, over: chooser.preferred(m.routes), code: code)
     }
 
     func disconnect() {
         target = nil; disconnected = true
+        news.reset()
         client.disconnect(); state = .idle; link = .none; spokenLink = .none
     }
 
     func setBluetooth(_ on: Bool) {
         bluetooth = on
         client.setBluetooth(on)
-        if !on && route == .bluetooth { client.disconnect(); state = .idle; link = .none }
+        if !on && route == .bluetooth { news.reset(); client.disconnect(); state = .idle; link = .none }
     }
 
     /// Called when the app comes back to the front.
@@ -148,24 +158,27 @@ final class Model: ObservableObject {
     private func connectionChanged(_ s: MirrorClient.ConnectionState) {
         let was = state
         state = s
-        UIApplication.shared.isIdleTimerDisabled = keepAwake && { if case .connected = s { return true }; return false }()
         switch s {
         case .connected(let n):
             pairingInProgress = false
             if let route { chooser.connectionSucceeded(route) }
-            if was != s && !switching { say("Connected to \(n)") }
-            switching = false
+            // Bluetooth may only now have given the full name. Without it, another paired Mac could be picked next.
+            if target?.name != n { target = DiscoveredMac(name: n) }
+            if news.connected() { say("Connected to \(n)") }
             announceLink()
         case .needsPairing(let n):
+            news.reset()
             say("\(n) needs pairing again")
         case .incompatible(let m):
             target = nil
             incompatible = m
+            news.reset()
             say(m)
         case .failed, .idle:
             if let route { chooser.connectionFailed(route) }
-            if case .connected = was { say("Connection lost") }
-            switching = false
+            var wasConnected = false
+            if case .connected = was { wasConnected = true }
+            if news.failed(wasConnected: wasConnected) { say("Connection lost") }
             // The pairing sheet has closed by now, so say why it failed.
             if pairingInProgress, case .failed(let m) = s { pairingInProgress = false; say(m) }
         default: break
@@ -179,7 +192,11 @@ final class Model: ObservableObject {
         case .hello: break
         case .regions(let r):
             regions = r
-            for x in r where lastStatus[x.id] == nil { lastStatus[x.id] = x.status }
+            // A status that changed while disconnected arrives only here.
+            for x in r where lastStatus[x.id] != x.status {
+                if lastStatus[x.id] != nil { say("\(x.name), \(x.status.spoken)") }
+                lastStatus[x.id] = x.status
+            }
             if selected == nil { selected = r.first?.id }
         case .status(let id, let s):
             if let i = regions.firstIndex(where: { $0.id == id }) { regions[i].status = s }

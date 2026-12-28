@@ -92,7 +92,14 @@ public enum RegionStepper {
 public enum Delta {
     /// The part of `new` that was not in `old`, when `new` extends `old`. Otherwise all of `new`.
     public static func newPart(old: String?, new: String) -> String {
-        guard let old, !old.isEmpty, new.hasPrefix(old) else { return new }
+        guard let old, !old.isEmpty else { return new }
+        guard new.hasPrefix(old) else {
+            // Only the last characters changed, such as markdown markers vanishing: start at the word that changed.
+            let common = zip(old, new).prefix { $0 == $1 }.count
+            guard common >= 8, old.count - common <= max(8, old.count / 5) else { return new }
+            let start = new.prefix(common).lastIndex(where: \.isWhitespace) ?? new.startIndex
+            return new[start...].trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         return String(new.dropFirst(old.count)).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
